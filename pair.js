@@ -10,6 +10,8 @@ import https from 'node:https';
 import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import axios from 'axios';
+import { t as L, normLang, LANGS, DEFAULT_LANG } from './lang.js';
+import { handleGroup, isGroupCommand } from './groups.js';
 import pino from 'pino';
 import dotenv from 'dotenv';
 import { handleSocial } from './social.js';
@@ -398,6 +400,8 @@ const SETTING_DEFS = [
   { key: 'DL_SONG', cmd: 'songdl', group: 'Downloaders', label: 'Songs (.song)', desc: 'Search YouTube & download songs as MP3', def: true },
   { key: 'DL_SC', cmd: 'scdl', group: 'Downloaders', label: 'SinhalaCartoons (.sc)', desc: 'Search & download cartoons / movies / episodes from SinhalaCartoons', def: true },
   { key: 'DL_CINE', cmd: 'cinedl', group: 'Downloaders', label: 'CineSubz (.cine)', desc: 'Search & download CineSubz movies / TV with the CineSubz API', def: true },
+  { key: 'DL_HELA', cmd: 'heladl', group: 'Downloaders', label: 'HelaSub (.hela)', desc: 'Search & download Sinhala-sub movies from HelaSub', def: true },
+  { key: 'DL_ANIME', cmd: 'animedl', group: 'Downloaders', label: 'Anime (.anime)', desc: 'Search anime & download episodes', def: true },
   { key: 'DL_BOOK', cmd: 'bookdl', group: 'Downloaders', label: 'Books (.book)', desc: 'Search & download romantic books (PDF / EPUB)', def: true },
   ...Object.entries(SOURCES).map(([id, x]) => ({ key: `SRC_${id}`, cmd: `src_${id}`, group: 'Movie sources', label: x.label, desc: `Search & download from ${x.label}`, def: true })),
 ];
@@ -405,6 +409,7 @@ const LIKE_EMOJIS = ['❤️', '🔥', '😍', '👍', '😂', '💕', '🎉', '
 // text settings (editable from WhatsApp number menu: .setting)
 const DEFAULT_MOVIE_CAPTION = '🎬 *{title}* {year}\n🎞️ *Quality:* {quality}\n📊 *Size:* {size}\n🗿 *Source:* {source}';
 const TEXT_DEFS = [
+  { key: 'LANG', label: 'Bot language', def: DEFAULT_LANG, hint: 'Bot replies language: Singlish / සිංහල / English. (.lang en|sing|si)', options: LANGS },
   { key: 'BOT_NAME', label: 'Bot name', def: '', hint: 'Menu / alive / footer wala pennana nama.' },
   { key: 'FOOTER', label: 'Message footer', def: '', hint: 'Hama bot message ekema yata thiyena footer eka.' },
   { key: 'MOVIE_FOOTER', label: 'Movie footer', def: '', hint: 'Movie file / post caption eke yata footer eka.' },
@@ -566,6 +571,8 @@ ${srcLines}
 ╭━━〔 📥 *DOWNLOADERS* 〕
 ┃ ${P}yt <name / youtube url>
 ┃ ${P}apk <app name>
+┃ ${P}hela <movie>  _(HelaSub · Sinhala subs)_
+┃ ${P}anime <name>  _(search + episodes)_
 ┃ ${P}pd <pixeldrain link>
 ┃ ${P}song <song name>  _(MP3)_
 ┃ ${P}sc <cartoon / movie>  _(SinhalaCartoons)_
@@ -605,7 +612,7 @@ const MENU_CATS = [
     mCmd('sendmovie <link> <name>', 'DubZoneLK → CineSubz full movie, else MovieBox trailer'),
   ]) },
   { icon: '📥', name: 'Downloaders', sub: 'youtube · apk · trailers', build: ctx => mBox('📥 *DOWNLOADERS*', [
-    mCmd('yt <name / link>', 'YouTube video or audio, any quality'), mCmd('apk <app name>', 'APKMody apps & games'), mCmd('mb <movie name>', 'MovieBox trailer'), mCmd('pd <pixeldrain link>', 'Pixeldrain file downloader'), mCmd('song <song name>', 'YouTube song (MP3)'), mCmd('sc <cartoon / movie>', 'SinhalaCartoons'), mCmd('lite <app name>', 'LiteAPKs mod APKs'), mCmd('book <genre>', 'Romantic books (PDF / EPUB)'),
+    mCmd('yt <name / link>', 'YouTube video or audio, any quality'), mCmd('apk <app name>', 'APKMody apps & games'), mCmd('hela <movie>', 'HelaSub: Sinhala-sub movies, pick quality'), mCmd('anime <name>', 'Anime search + episode download'), mCmd('mb <movie name>', 'MovieBox trailer'), mCmd('pd <pixeldrain link>', 'Pixeldrain file downloader'), mCmd('song <song name>', 'YouTube song (MP3)'), mCmd('sc <cartoon / movie>', 'SinhalaCartoons'), mCmd('lite <app name>', 'LiteAPKs mod APKs'), mCmd('book <genre>', 'Romantic books (PDF / EPUB)'),
     '', ...mState(ctx, ['Downloaders']),
   ]) },
   { icon: '🛡️', name: 'Protection', sub: 'anti delete · edit · call · link', build: ctx => mBox('🛡️ *PROTECTION*', [...mState(ctx, ['Protection', 'Groups']), '', mCmd('vv', 'Reply to a view-once message (owner)')]) },
@@ -732,6 +739,8 @@ async function handlePick(ctx, chat, msg, w, idx) {
   if (w.stage.startsWith('yt_')) return handleYt(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('mb_')) return handleMb(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('apk_')) return handleApk(ctx, chat, msg, w, idx);
+  if (w.stage.startsWith('hela_')) return handleHela(ctx, chat, msg, w, idx);
+  if (w.stage.startsWith('anime_')) return handleAnime(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('dm_')) return handleDm(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('cz_')) return handleCz(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('bk_')) return handleBook(ctx, chat, msg, w, idx);
@@ -739,7 +748,7 @@ async function handlePick(ctx, chat, msg, w, idx) {
   if (w.stage.startsWith('song_')) return handleSong(ctx, chat, msg, w, idx);
   const list = w.stage === 'search' ? w.data.results : w.stage === 'episodes' ? w.data.episodes : w.data.links;
   if (!(idx >= 0 && idx < list.length)) {
-    return sock.sendMessage(chat, { text: `❌ 1 - ${list.length} athara number ekak denna.` }, { quoted });
+    return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: list.length })}` }, { quoted });
   }
   await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
@@ -875,7 +884,7 @@ async function showDzLinks(ctx, chat, quoted, meta, links, locked = []) {
 async function handleDz(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
-  const bad = n => sock.sendMessage(chat, { text: `❌ 1 - ${n} athara number ekak denna.` }, { quoted });
+  const bad = n => sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: n })}` }, { quoted });
   try {
     // 1) search result chosen
     if (w.stage === 'dz_search') {
@@ -1378,7 +1387,10 @@ export function setSettings(number, changes) {
   const ctx = sessions.get(number);
   if (!ctx) return null;
   for (const d of SETTING_DEFS) if (typeof changes?.[d.key] === 'boolean') ctx.settings[d.key] = changes[d.key];
-  for (const d of TEXT_DEFS) if (typeof changes?.[d.key] === 'string') ctx.settings[d.key] = changes[d.key].trim().slice(0, 1000);
+  for (const d of TEXT_DEFS) if (typeof changes?.[d.key] === 'string') {
+    const v = changes[d.key].trim().slice(0, 1000);
+    ctx.settings[d.key] = d.key === 'LANG' ? normLang(v) : v;
+  }
   if (changes?.CLEAR_MOVIE_GROUP === true) { ctx.settings.MOVIE_GROUP = ''; ctx.settings.MOVIE_GROUP_NAME = ''; }
   saveSettings(number, ctx.settings);
   return ctx.settings;
@@ -1409,7 +1421,7 @@ function settingsMenu(ctx) {
 async function handleSettingsPick(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const item = w.data.order[idx];
-  if (!item) return sock.sendMessage(chat, { text: `❌ 1 - ${w.data.order.length} athara number ekak denna.` }, { quoted: msg });
+  if (!item) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: w.data.order.length })}` }, { quoted: msg });
   w.exp = Date.now() + WAIT_TTL;
 
   if (item.type === 'toggle') {
@@ -1427,6 +1439,7 @@ async function handleSettingsPick(ctx, chat, msg, w, idx) {
   }
 
   const d = TEXT_DEFS.find(x => x.key === item.key);
+  if (d.options) d.hint = `${d.hint}\n   Values: en | sing | si`;
   const sent = await sock.sendMessage(chat, {
     text: `✏️ *${d.label}*\n\n*Now:* ${ctx.settings[d.key] || '_default_'}\n\n💡 ${d.hint}\n\n📝 *Me message ekata REPLY karala aluth value eka yawanna.*\n_reset_ = default  •  _cancel_ = nawattanna${foot(ctx)}`,
   }, { quoted: msg });
@@ -1439,7 +1452,7 @@ async function handleSetText(ctx, chat, msg, id, w, text) {
   ctx.waiting.delete(id);
   const say = t => sock.sendMessage(chat, { text: t + foot(ctx) }, { quoted: msg });
   if (/^cancel$/i.test(text)) return say('🚫 Cancelled.');
-  ctx.settings[d.key] = /^reset$/i.test(text) ? '' : text.trim();
+  ctx.settings[d.key] = /^reset$/i.test(text) ? (d.key === 'LANG' ? DEFAULT_LANG : '') : (d.key === 'LANG' ? normLang(text.trim().toLowerCase()) : text.trim());
   await saveSettings(ctx.number, ctx.settings);
   await sock.sendMessage(chat, { react: { text: '✅', key: msg.key } }).catch(() => {});
   return say(`✅ *${d.label}* updated!\n\n${ctx.settings[d.key] || '_default_'}\n\n💡 _${PREFIX}setting_ eken tawath wenas karanna puluwan.`);
@@ -1519,7 +1532,7 @@ async function cmdMb(ctx, chat, msg, q) {
 async function handleMb(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const list = w.data.results;
-  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `❌ 1 - ${list.length} athara number ekak denna.` }, { quoted: msg });
+  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: list.length })}` }, { quoted: msg });
   await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
   try {
     const item = list[idx];
@@ -1675,7 +1688,7 @@ async function cmdDm(ctx, chat, msg, query) {
 async function handleDm(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
-  const bad = n => sock.sendMessage(chat, { text: `❌ 1 - ${n} athara number ekak denna.` }, { quoted });
+  const bad = n => sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: n })}` }, { quoted });
   try {
     // 1) search result chosen
     if (w.stage === 'dm_search') {
@@ -1799,7 +1812,7 @@ async function cmdCz(ctx, chat, msg, query) {
 async function handleCz(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
-  const bad = n => sock.sendMessage(chat, { text: `❌ 1 - ${n} athara number ekak denna.` }, { quoted });
+  const bad = n => sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: n })}` }, { quoted });
   try {
     // 1) search result chosen
     if (w.stage === 'cz_search') {
@@ -1945,7 +1958,7 @@ async function handleYt(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
   const list = w.stage === 'yt_search' ? w.data.results : w.data.formats;
-  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `❌ 1 - ${list.length} athara number ekak denna.` }, { quoted });
+  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: list.length })}` }, { quoted });
   await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
   try {
     if (w.stage === 'yt_search') {
@@ -1995,7 +2008,7 @@ async function handleApk(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
   const list = w.stage === 'apk_search' ? w.data.results : w.data.info.downloads;
-  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `❌ 1 - ${list.length} athara number ekak denna.` }, { quoted });
+  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: list.length })}` }, { quoted });
   await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
   try {
     if (w.stage === 'apk_search') {
@@ -2027,6 +2040,147 @@ async function handleApk(ctx, chat, msg, w, idx) {
   } catch (e) {
     await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock.sendMessage(chat, { text: `❌ *Error:* ${clip(e.message, 200)}${foot(ctx)}` }, { quoted });
+  }
+}
+
+
+// ------------------------------------------------------------
+//  🎬 HELASUB  .hela <name>     (search -> info -> quality -> file)
+//  🎌 ANIME    .anime <name>    (search -> episodes -> file)
+//  endpoints: /v1/helasub/{search,info,dl}  /v1/anime/{search,info,dl}
+// ------------------------------------------------------------
+const shaggyGet = async (p, params, timeout = 30000) => {
+  const r = await web.get(`${SHAGGY_PROXY}${p}`, { params: { ...params, api_key: SHAGGY_KEY }, timeout });
+  if (r.data?.status === false) throw new Error(r.data.message || r.data.error || 'API error');
+  return r.data;
+};
+const extOf = (name, fallback) => (String(name || '').match(/\.([a-z0-9]{2,4})$/i) || [])[1]?.toLowerCase() || fallback;
+
+async function cmdHela(ctx, chat, msg, q) {
+  const { sock } = ctx;
+  const say = t => sock.sendMessage(chat, { text: t + foot(ctx) }, { quoted: msg });
+  if (!q) return say(L(ctx, 'hela_usage', { p: PREFIX }));
+  await sock.sendMessage(chat, { react: { text: '🔍', key: msg.key } }).catch(() => {});
+  try {
+    const d = await cached(`hela:s:${q.toLowerCase()}`, 10 * 60 * 1000, () => shaggyGet('/v1/helasub/search', { q, page: 1 }));
+    const results = (d.results || []).filter(x => x?.url && x?.title).slice(0, 12);
+    if (!results.length) return say(L(ctx, 'no_results', { q }));
+    let t = `${L(ctx, 'hela_title')}\n📋 « ${clip(q, 40)} »\n\n`;
+    results.forEach((it, i) => { t += `*${pad(i + 1)}* ➜ ${clip(it.title, 55)}${it.language ? `\n      🗣️ ${it.language}` : ''}\n`; });
+    t += `\n${L(ctx, 'reply_number')}${foot(ctx)}`;
+    const sent = await sendRich(ctx, chat, results[0].poster || logoContent(), t, msg);
+    addWait(ctx, chat, sent.key.id, 'hela_search', { results });
+  } catch (e) {
+    await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await say(L(ctx, 'error', { e: clip(e.message, 150) }));
+  }
+}
+
+async function handleHela(ctx, chat, msg, w, idx) {
+  const { sock } = ctx;
+  const quoted = msg;
+  const list = w.stage === 'hela_search' ? w.data.results : w.data.info.downloads;
+  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: L(ctx, 'pick_range', { n: list.length }) }, { quoted });
+  await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  try {
+    if (w.stage === 'hela_search') {
+      const it = list[idx];
+      const d = await cached(`hela:i:${it.url}`, 15 * 60 * 1000, () => shaggyGet('/v1/helasub/info', { url: it.url }));
+      const r = d.result || d;
+      const downloads = (r.downloads || []).filter(x => x?.quality);
+      if (!downloads.length) throw new Error('Download links hamu une naha.');
+      const info = { url: it.url, title: r.title || it.title, poster: r.poster || it.poster, downloads };
+      let t = `🎬 *${info.title}*\n`;
+      if (r.rating || r.imdb) t += `⭐ *TMDB:* ${r.rating || '-'}  •  *IMDb:* ${r.imdb || '-'}\n`;
+      if (r.language) t += `🗣️ *Lang:* ${r.language}\n`;
+      if (r.duration) t += `⏳ *Duration:* ${r.duration}\n`;
+      if (Array.isArray(r.genres) && r.genres.length) t += `🎭 *Genres:* ${r.genres.join(', ')}\n`;
+      t += `\n${L(ctx, 'hela_options')}\n`;
+      downloads.forEach((x, i) => { t += `*${pad(i + 1)}* ➜ ${x.type === 'subtitle' ? '💬' : '📥'} ${x.quality}  💾 ${x.size || 'N/A'}\n`; });
+      t += `\n${L(ctx, 'reply_number')}${foot(ctx)}`;
+      const sent = await sendRich(ctx, chat, info.poster || logoContent(), t, quoted);
+      return addWait(ctx, chat, sent.key.id, 'hela_download', { info });
+    }
+    const { info } = w.data, x = list[idx];
+    let r;
+    try { r = await shaggyGet('/v1/helasub/dl', { url: info.url, quality: x.quality }, 60000); }
+    catch { r = await shaggyGet('/v1/helasub/dl', { url: info.url, index: idx }, 60000); }   // e.g. subtitle option
+    const link = r.proxy_url || r.download_url || r.direct_url;
+    if (!link) throw new Error('Download link eka hamu une naha.');
+    const ext = extOf(r.filename, x.type === 'subtitle' ? 'zip' : 'mkv');
+    return sendFile(ctx, chat, quoted, {
+      title: info.title, site: 'HelaSub', poster: info.poster,
+      file: {
+        ext, mime: r.content_type || MIMES[ext] || 'application/octet-stream', name: r.filename || `${safeName(info.title)}.${ext}`,
+        caption: real => `🎬 *${info.title}*\n🎞️ *Quality:* ${x.quality}\n📊 *Size:* ${r.size_bytes ? fmtBytes(r.size_bytes) : fmtBytes(real)}\n🗿 *Source:* HelaSub${movieFoot(ctx)}`,
+      },
+    }, { link, quality: x.quality, tag: '' });
+  } catch (e) {
+    await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock.sendMessage(chat, { text: `${L(ctx, 'error', { e: clip(e.message, 200) })}${foot(ctx)}` }, { quoted });
+  }
+}
+
+async function cmdAnime(ctx, chat, msg, q) {
+  const { sock } = ctx;
+  const say = t => sock.sendMessage(chat, { text: t + foot(ctx) }, { quoted: msg });
+  if (!q) return say(L(ctx, 'anime_usage', { p: PREFIX }));
+  await sock.sendMessage(chat, { react: { text: '🔍', key: msg.key } }).catch(() => {});
+  try {
+    const d = await cached(`anime:s:${q.toLowerCase()}`, 10 * 60 * 1000, () => shaggyGet('/v1/anime/search', { q }));
+    const results = (d.results || []).filter(x => x?.url && x?.title).slice(0, 12);
+    if (!results.length) return say(L(ctx, 'no_results', { q }));
+    let t = `${L(ctx, 'anime_title')}\n📋 « ${clip(q, 40)} »\n\n`;
+    results.forEach((it, i) => { t += `*${pad(i + 1)}* ➜ ${clip(it.title, 55)}\n`; });
+    t += `\n${L(ctx, 'reply_number')}${foot(ctx)}`;
+    const sent = await sendRich(ctx, chat, results[0].poster || logoContent(), t, msg);
+    addWait(ctx, chat, sent.key.id, 'anime_search', { results });
+  } catch (e) {
+    await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await say(L(ctx, 'error', { e: clip(e.message, 150) }));
+  }
+}
+
+async function handleAnime(ctx, chat, msg, w, idx) {
+  const { sock } = ctx;
+  const quoted = msg;
+  const list = w.stage === 'anime_search' ? w.data.results : w.data.info.episodes;
+  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: L(ctx, 'pick_range', { n: list.length }) }, { quoted });
+  await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  try {
+    if (w.stage === 'anime_search') {
+      const it = list[idx];
+      const d = await cached(`anime:i:${it.url}`, 15 * 60 * 1000, () => shaggyGet('/v1/anime/info', { url: it.url }));
+      const r = d.data || d;
+      const seen = new Set();
+      const episodes = (r.episodes || []).filter(e => e?.episode != null && !seen.has(e.episode) && seen.add(e.episode)).sort((a, b) => a.episode - b.episode);
+      if (!episodes.length) throw new Error('Episodes hamu une naha.');
+      const info = { url: it.url, title: r.title || it.title, poster: r.poster || it.poster, episodes };
+      let t = `🎌 *${info.title}*\n`;
+      if (r.title_japanese) t += `🈶 _${clip(r.title_japanese, 60)}_\n`;
+      if (r.year || r.score) t += `📅 ${r.year || '-'}  •  ⭐ ${r.score || '-'}\n`;
+      if (Array.isArray(r.tags) && r.tags.length) t += `🏷️ ${r.tags.slice(0, 6).join(', ')}\n`;
+      if (r.description) t += `\n📖 _${clip(r.description, 280)}_\n`;
+      t += `\n${L(ctx, 'anime_eps')} (${episodes.length})\n`;
+      episodes.slice(0, 120).forEach((e, i) => { t += `*${pad(i + 1)}* ➜ Episode ${e.episode}\n`; });
+      t += `\n${L(ctx, 'reply_number')}${foot(ctx)}`;
+      const sent = await sendRich(ctx, chat, info.poster || logoContent(), t, quoted);
+      return addWait(ctx, chat, sent.key.id, 'anime_episode', { info });
+    }
+    const { info } = w.data, ep = list[idx];
+    const r = (await shaggyGet('/v1/anime/dl', { url: info.url, ep: ep.episode }, 60000)).data;
+    const link = r?.download_url || r?.stream_url || (r?.stream_urls || [])[0];
+    if (!link) throw new Error('Download link eka hamu une naha.');
+    return sendFile(ctx, chat, quoted, {
+      title: `${info.title} EP${ep.episode}`, site: 'AnimeHeaven', poster: info.poster,
+      file: {
+        ext: 'mp4', mime: 'video/mp4', name: `${safeName(info.title)}_EP${ep.episode}.mp4`,
+        caption: real => `🎌 *${info.title}*\n📺 *Episode:* ${ep.episode}\n📊 *Size:* ${fmtBytes(real)}${movieFoot(ctx)}`,
+      },
+    }, { link, quality: `EP${ep.episode}`, tag: '' });
+  } catch (e) {
+    await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock.sendMessage(chat, { text: `${L(ctx, 'error', { e: clip(e.message, 200) })}${foot(ctx)}` }, { quoted });
   }
 }
 
@@ -2120,7 +2274,7 @@ async function scSendFile(ctx, chat, quoted, url, title, label) {
 async function handleSC(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
-  const bad = n => sock.sendMessage(chat, { text: `❌ 1 - ${n} athara number ekak denna.` }, { quoted });
+  const bad = n => sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: n })}` }, { quoted });
   try {
     if (w.stage === 'sc_search') {
       const list = w.data.items;
@@ -2210,7 +2364,7 @@ async function songDownload(ctx, chat, quoted, v) {
 async function handleSong(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const list = w.data.results;
-  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `❌ 1 - ${list.length} athara number ekak denna.` }, { quoted: msg });
+  if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: list.length })}` }, { quoted: msg });
   await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
   try { await songDownload(ctx, chat, msg, list[idx]); }
   catch (e) {
@@ -2292,7 +2446,7 @@ async function cmdBook(ctx, chat, msg, genre) {
 async function handleBook(ctx, chat, msg, w, idx) {
   const { sock } = ctx;
   const quoted = msg;
-  const bad = n => sock.sendMessage(chat, { text: `❌ 1 - ${n} athara number ekak denna.` }, { quoted });
+  const bad = n => sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: n })}` }, { quoted });
   try {
     if (w.stage === 'bk_search') {
       const list = w.data.books;
@@ -2475,7 +2629,7 @@ async function onMessage(ctx, msg, type) {
   })) return;
 
   if (['setting', 'settings'].includes(cmd)) {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
     if (!args.length) {
       const { text, order } = settingsMenu(ctx);
       const sent = await reply({ text });
@@ -2495,7 +2649,7 @@ async function onMessage(ctx, msg, type) {
   if (['fullmenu', 'commands', 'cmds'].includes(cmd)) return reply({ text: menuText(ctx) });
 
   if (['panel', 'login'].includes(cmd)) {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
     try {
       await issueLoginKey(ctx);
       if (numOf(chat) !== ctx.number) await reply({ text: `🔐 Login key eka oyage *Message yourself* chat ekata yawwa.${foot(ctx)}` });
@@ -2514,7 +2668,7 @@ async function onMessage(ctx, msg, type) {
   }
 
   if (['cinesubz', 'cine', 'cinesub', 'cinesubz2'].includes(cmd)) {
-    if (ctx.settings.DL_CINE === false) return reply({ text: `🚫 .cine owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_CINE === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'cine' })}${foot(ctx)}` });
     return cmdCineShaggy(ctx, chat, msg, args);
   }
   if (['movie', 'm', 'mv', 'film', 'tv'].includes(cmd)) return cmdMovie(ctx, chat, msg, args.join(' '), ALL_SOURCES);
@@ -2522,69 +2676,87 @@ async function onMessage(ctx, msg, type) {
 
   if (cmd === 'dz') return cmdDz(ctx, chat, msg, args.join(' '));
   if (cmd === 'cz') {
-    if (ctx.settings.DL_CZ === false) return reply({ text: `🚫 .cz owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_CZ === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'cz' })}${foot(ctx)}` });
     return cmdCz(ctx, chat, msg, args.join(' '));
   }
   if (cmd === 'dm') {
-    if (ctx.settings.DL_DM === false) return reply({ text: `🚫 .dm owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_DM === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'dm' })}${foot(ctx)}` });
     return cmdDm(ctx, chat, msg, args.join(' '));
   }
 
+  if (isGroupCommand(cmd)) {
+    if (await handleGroup({ ctx, chat, msg, cmd, args, isOwner, sender, groupMeta, idsOf, numOf, PREFIX, foot })) return;
+  }
+  if (cmd === 'lang' || cmd === 'language') {
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
+    const v = String(args[0] || '').toLowerCase();
+    if (!['en', 'sing', 'si'].includes(v)) return reply({ text: `${L(ctx, 'lang_usage', { p: PREFIX })}\n\n_Now: ${normLang(ctx.settings.LANG)}_${foot(ctx)}` });
+    ctx.settings.LANG = v; await saveSettings(ctx.number, ctx.settings);
+    return reply({ text: `${L(ctx, 'lang_set')}${foot(ctx)}` });
+  }
+  if (cmd === 'hela' || cmd === 'helasub' || cmd === 'hs') {
+    if (ctx.settings.DL_HELA === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'hela' })}${foot(ctx)}` });
+    return cmdHela(ctx, chat, msg, args.join(' '));
+  }
+  if (cmd === 'anime' || cmd === 'ani') {
+    if (ctx.settings.DL_ANIME === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'anime' })}${foot(ctx)}` });
+    return cmdAnime(ctx, chat, msg, args.join(' '));
+  }
   if (cmd === 'mb') {
-    if (ctx.settings.DL_MB === false) return reply({ text: `🚫 .mb owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_MB === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'mb' })}${foot(ctx)}` });
     return cmdMb(ctx, chat, msg, args.join(' '));
   }
   if (cmd === 'sendmovie') {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
     return cmdSendMovie(ctx, chat, msg, args);
   }
   if (cmd === 'yt') {
-    if (ctx.settings.DL_YT === false) return reply({ text: `🚫 .yt owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_YT === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'yt' })}${foot(ctx)}` });
     return cmdYt(ctx, chat, msg, args.join(' '));
   }
   if (cmd === 'apk') {
-    if (ctx.settings.DL_APK === false) return reply({ text: `🚫 .apk owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_APK === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'apk' })}${foot(ctx)}` });
     return cmdApk(ctx, chat, msg, args.join(' '));
   }
   if (cmd === 'send') {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
     if (!ctx.settings.MOVIE_GROUP) return reply({ text: `❌ Movie group eka set karala naha.\n\n📝 Web panel (/setting → Movie group) eken group eka set karanna${foot(ctx)}` });
     return cmdMovie(ctx, chat, msg, args.join(' '), ALL_SOURCES, { jid: ctx.settings.MOVIE_GROUP, name: ctx.settings.MOVIE_GROUP_NAME || 'Movie Group' });
   }
 
   if (cmd === 'react') {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });   // uses a paid API key
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });   // uses a paid API key
     return cmdReact(ctx, chat, msg, args);
   }
 
   if (['pd', 'pixel', 'pixeldrain'].includes(cmd)) return cmdPixeldrain(ctx, chat, msg, args);
 
   if (cmd === 'song') {
-    if (ctx.settings.DL_SONG === false) return reply({ text: `🚫 .song owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_SONG === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'song' })}${foot(ctx)}` });
     return cmdSong(ctx, chat, msg, args.join(' '));
   }
   if (cmd === 'sc') {
-    if (ctx.settings.DL_SC === false) return reply({ text: `🚫 .sc owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_SC === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'sc' })}${foot(ctx)}` });
     return cmdSC(ctx, chat, msg, args.join(' '));
   }
   if (cmd === 'lite') {
-    if (ctx.settings.DL_LITE === false) return reply({ text: `🚫 .lite owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_LITE === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'lite' })}${foot(ctx)}` });
     return cmdLite(ctx, chat, msg, args.join(' '));
   }
   if (['tt', 'tiktok', 'tts', 'fb', 'fbdl', 'facebook'].includes(cmd)) return handleSocial(sock, chat, msg, cmd, args.join(' ').trim(), foot(ctx));
   if (cmd === 'pair') return cmdPair(ctx, chat, msg, args, isOwner, sender);
   if (cmd === 'book') {
-    if (ctx.settings.DL_BOOK === false) return reply({ text: `🚫 .book owner disable karala thiyenne.${foot(ctx)}` });
+    if (ctx.settings.DL_BOOK === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'book' })}${foot(ctx)}` });
     return cmdBook(ctx, chat, msg, args.join(' '));
   }
 
   if (cmd === 'vv' || cmd === 'viewonce') {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
     return cmdVV(ctx, chat, msg, p);
   }
 
   if (TOGGLES[cmd]) {
-    if (!isOwner) return reply({ text: `🔒 Owner only command.${foot(ctx)}` });
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
     const key = TOGGLES[cmd];
     const a = String(args[0] || '').toLowerCase();
     if (['on', 'true', 'enable', '1'].includes(a)) ctx.settings[key] = true;
@@ -3373,7 +3545,7 @@ const panelData = ctx => ({
   online: ctx.open,
   defs: SETTING_DEFS.map(({ key, label, desc, group, warn }) => ({ key, label, desc, group, warn: warn || '' })),
   values: ctx.settings,
-  texts: TEXT_DEFS.map(({ key, label, hint }) => ({ key, label, hint })),
+  texts: TEXT_DEFS.map(({ key, label, hint, options }) => ({ key, label, hint, ...(options ? { options } : {}) })),
   info: { botName: botName(ctx), botDefault: BOT_NAME, dev: DEV, prefix: PREFIX, movieGroup: ctx.settings.MOVIE_GROUP ? (ctx.settings.MOVIE_GROUP_NAME || 'Movie Group') : '', defaultCaption: DEFAULT_MOVIE_CAPTION },
 });
 router.get('/settings', (req, res) => {
