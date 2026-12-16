@@ -1,0 +1,33 @@
+{
+  "name": "dragon-xmd",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "DRAGON XMD - WhatsApp movie bot with web pairing | DEV BY SHAGGY AND DRAGON BABE (CHETHANA)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@dnuzi/baileys": "latest",
+    "@hiroosy/baileys-lite": "0.3.3",
+    "axios": "^1.7.9",
+    "compression": "^1.7.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "fs-extra": "^11.3.0",
+    "mongodb": "^6.10.0",
+    "pino": "^9.6.0",
+    "sharp": "^0.33.5"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "movies",
+    "baileys"
+  ],
+  "author": "Shaggy And Dragon babe (chethana)",
+  "license": "MIT"
+}
