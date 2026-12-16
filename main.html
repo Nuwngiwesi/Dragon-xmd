@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="preload" as="image" href="https://files.catbox.moe/44q6nh.png">
 <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Poppins:wght@400;600;700&display=swap" rel="stylesheet">
-<style>
+<style>html:not(.js) .rv{opacity:1!important;transform:none!important}
 :root{--bg:#07040a;--card:rgba(24,12,22,.62);--edge:rgba(255,120,60,.22);--ice:#fff3ea;--mut:#b99a8d;--fire:#ff5a1f;--gold:#ffb62e;--red:#ff2d55;--vio:#a855f7;--cyan:#22d3ee;--ok:#34d399}
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 html{scroll-behavior:smooth}
@@ -167,6 +167,7 @@ footer small{display:block;margin-top:6px;opacity:.7}
 </style>
 </head>
 <body>
+<script>document.documentElement.className='js';setTimeout(function(){[].forEach.call(document.querySelectorAll('.rv'),function(e){e.classList.add('in')})},1800)</script>
 <canvas id="fx" aria-hidden="true"></canvas>
 <div class="wrap">
   <header class="rv">
@@ -310,23 +311,238 @@ footer small{display:block;margin-top:6px;opacity:.7}
   </footer>
 </div>
 <script>
-/* 🎨 theme picker */
-(function(){
-var T=[['amber','Amber',['#ffb43a','#24163d','#170d2a'],'#170d2a'],['crystal','Crystal',['#8b7bff','#5fe3ff','#e6f6ff'],'#05070f'],['emerald','Emerald',['#34d399','#0f2a26','#07181a'],'#07181a'],['rose','Rose',['#ff6b8b','#2a1020','#1a0a14'],'#1a0a14'],['ocean','Ocean',['#38bdf8','#0f2038','#08111f'],'#08111f']];
-var root=document.documentElement,o=document.getElementById('thmO'),w=document.getElementById('thm'),b=document.getElementById('thmB'),meta=document.querySelector('meta[name=theme-color]');
-function cur(){return root.getAttribute('data-theme')||'amber'}
-function apply(k,save){var t=T.filter(function(x){return x[0]===k})[0]||T[0];root.setAttribute('data-theme',t[0]);if(meta)meta.setAttribute('content',t[3]);
- if(save){try{localStorage.setItem('mv.theme',t[0])}catch(e){}}
- [].forEach.call(o.children,function(el){el.setAttribute('aria-pressed',el.getAttribute('data-k')===t[0])})}
-o.innerHTML=T.map(function(t){return '<button type="button" class="opt" data-k="'+t[0]+'" aria-pressed="false"><span class="sw3">'+t[2].map(function(c){return '<i style="background:'+c+'"></i>'}).join('')+'</span>'+t[1]+'</button>'}).join('');
-o.addEventListener('click',function(e){var x=e.target.closest('.opt');if(x)apply(x.getAttribute('data-k'),true)});
-function tog(v){w.classList.toggle('open',v);b.setAttribute('aria-expanded',v)}
-b.addEventListener('click',function(e){e.stopPropagation();tog(!w.classList.contains('open'))});
-document.addEventListener('click',function(e){if(!w.contains(e.target))tog(false)});
-document.addEventListener('keydown',function(e){if(e.key==='Escape')tog(false)});
-apply(cur(),false);
-})();
+var $=function(i){return document.getElementById(i)};
+var FOOT='ᴅᴇᴠ ʙʏ sʜᴀɢɢʏ ᴀɴᴅ ᴅʀᴀɢᴏɴ ʙᴀʙᴇ (ᴄʜᴇᴛʜᴀɴᴀ)';
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function up(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'}
 
+/* ---------- pairing ---------- */
+var poll=null;
+$('go').onclick=function(){
+  var n=$('num').value.replace(/\D/g,''),msg=$('msg'),btn=$('go');
+  msg.className='msg';msg.textContent='';$('out').style.display='none';
+  if(n.length<9){msg.className='msg err';msg.textContent='Enter a valid number with country code.';return}
+  btn.disabled=true;btn.textContent='Generating…';
+  fetch('/code?number='+encodeURIComponent(n)).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})
+  .then(function(x){
+    btn.disabled=false;btn.textContent='Get pairing code';
+    if(!x.ok||!x.d.code){msg.className='msg err';msg.textContent=(x.d&&x.d.error)||'Something went wrong.';return}
+    showCode(x.d.code);$('out').style.display='block';
+    msg.className='msg ok';msg.textContent='Enter this code in WhatsApp within 60 seconds.';
+    var tries=0;clearInterval(poll);
+    poll=setInterval(function(){
+      if(++tries>80){clearInterval(poll);return}
+      fetch('/code/connected?number='+n).then(function(r){return r.json()}).then(function(d){
+        if(d.connected){clearInterval(poll);msg.className='msg ok';msg.textContent='✅ Connected! Send .menu to your bot.'}
+      }).catch(function(){});
+    },3000);
+  }).catch(function(){btn.disabled=false;btn.textContent='Get pairing code';msg.className='msg err';msg.textContent='Could not reach the server.'});
+};
+$('copy').onclick=function(){
+  var t=$('code').textContent;
+  (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){$('copy').textContent='Copied ✓'},function(){$('copy').textContent='Select & copy manually'});
+  setTimeout(function(){$('copy').textContent='Copy code'},1800);
+};
+
+/* ---------- settings panel (/setting) ---------- */
+var SET=location.pathname.replace(/\/+$/,'')==='/setting';
+if(SET){$('mainView').style.display='none';$('setView').style.display='block';document.title='DRAGON XMD | Settings'}
+var sNum='',sTok='',sAdm='',cur=null,filt='',resendT=null;
+var ICON={'Protection':'🛡️','Status':'📡','Groups':'👥','Chat':'💬','Mode':'⚙️','Downloaders':'📥','Movie sources':'🎬'};
+function toast(t,c){var e=$('toast');e.textContent=t;e.className='toast show'+(c?' '+c:'');clearTimeout(toast._t);toast._t=setTimeout(function(){e.className='toast'},c==='err'?4200:2000)}
+function smsg(t,c){var m=$('smsg');m.className='msg'+(c?' '+c:'');m.textContent=t||''}
+function req(method,path,body){
+  var hd={'Content-Type':'application/json'};
+  if(sTok)hd['x-session-token']=sTok;else if(sAdm)hd['x-admin-key']=sAdm;
+  return fetch(path+(method==='GET'?'?number='+sNum:''),{method:method,headers:hd,body:body?JSON.stringify(body):undefined})
+  .then(function(r){return r.json().then(function(d){return{ok:r.ok,s:r.status,d:d}})});
+}
+function sapi(method,body){return req(method,'/code/settings',body)}
+function wa(s){return esc(s).replace(/\*([^*\n]+)\*/g,'<b>$1</b>').replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?])/g,'$1<i>$2</i>').replace(/\n/g,'<br>')}
+function authFail(x){
+  if(x&&x.s===401){showLogin('Session expired — please log in again.');return true}
+  return false;
+}
+function showLogin(msg){
+  try{sessionStorage.removeItem('dragonPanel')}catch(e){}
+  sTok='';sAdm='';cur=null;$('panel').style.display='none';$('loginBox').style.display='block';
+  step(1);smsg(msg||'', msg?'err':'');
+}
+function step(n){
+  $('lg1').style.display=n===1?'block':'none';$('lg2').style.display=n===2?'block':'none';
+  $('st1').className='stp'+(n===1?' on':'');$('st2').className='stp'+(n===2?' on':'');
+}
+function cooldown(){
+  var left=30,b=$('sresend');b.disabled=true;clearInterval(resendT);
+  b.textContent='Resend ('+left+'s)';
+  resendT=setInterval(function(){left--;if(left<=0){clearInterval(resendT);b.disabled=false;b.textContent='Resend'}else b.textContent='Resend ('+left+'s)'},1000);
+}
+
+/* ----- paint ----- */
+function groupOf(g){return cur.defs.filter(function(x){return x.group===g})}
+function paintToggles(){
+  var q=filt.toLowerCase(),order=[],by={};
+  cur.defs.forEach(function(x){
+    if(q&&(x.label+' '+x.desc+' '+x.group).toLowerCase().indexOf(q)<0)return;
+    if(!by[x.group]){by[x.group]=[];order.push(x.group)}by[x.group].push(x);
+  });
+  var h='';
+  order.forEach(function(g){
+    var all=groupOf(g),on=all.filter(function(x){return cur.values[x.key]}).length;
+    h+='<div class="gcard"><div class="ghead"><div><b>'+(ICON[g]||'•')+' '+esc(g)+'</b><small>'+on+' of '+all.length+' on</small></div>'+
+       '<div class="gbtns"><button class="btn2" data-all="1" data-g="'+esc(g)+'">All on</button><button class="btn2" data-all="0" data-g="'+esc(g)+'">All off</button></div></div>';
+    by[g].forEach(function(x){
+      h+='<div class="sw"><div><b>'+esc(x.label)+'</b><small>'+esc(x.desc)+'</small>'+(x.warn?'<br><em>⚠ '+esc(x.warn)+'</em>':'')+'</div><button class="tg'+(cur.values[x.key]?' on':'')+'" data-k="'+x.key+'" aria-label="'+esc(x.label)+'" aria-pressed="'+(!!cur.values[x.key])+'"></button></div>';
+    });
+    h+='</div>';
+  });
+  $('list').innerHTML=h||'<div class="hint">No settings match “'+esc(filt)+'”.</div>';
+}
+function paintTexts(){
+  var h='';
+  cur.texts.forEach(function(t){
+    var v=cur.values[t.key]||'',big=t.key==='MOVIE_CAPTION';
+    h+='<div class="fld" data-k="'+t.key+'"><b>'+esc(t.label)+'</b><small>'+esc(t.hint)+'</small>'+
+      (big?'<textarea class="in" rows="5" placeholder="default">'+esc(v)+'</textarea>':'<input class="in" type="text" value="'+esc(v)+'" placeholder="default" autocomplete="off" style="letter-spacing:0;font-size:15px">')+
+      '<div class="row"><button class="sm" data-act="save">Save</button><button class="btn2 sm" data-act="reset">Reset to default</button></div></div>';
+  });
+  $('texts').innerHTML=h;
+}
+function tval(k){var el=document.querySelector('#texts [data-k="'+k+'"] .in');return el?el.value.trim():String(cur.values[k]||'')}
+function preview(){
+  if(!cur)return;
+  var bot=tval('BOT_NAME')||cur.info.botDefault,dev=cur.info.dev;
+  var foot=tval('MOVIE_FOOTER')||tval('FOOTER')||FOOT;
+  var tpl=tval('MOVIE_CAPTION')||cur.info.defaultCaption;
+  var v={title:'Avatar',year:'(2009)',quality:'720p',size:'1.20 GB',source:'CineSubz',bot:bot,dev:dev};
+  var cap=tpl.replace(/\{(\w+)\}/g,function(m,k){return k in v?v[k]:m}).trim();
+  $('pv').innerHTML=wa(cap)+'<div class="q">'+esc(foot)+'</div>';
+}
+function paintHead(){
+  $('av').textContent=String(sNum).slice(-2);$('whoNum').textContent='+'+sNum;
+  $('whoSub').textContent=cur.info.botName+' • prefix '+cur.info.prefix;
+  $('pdot').className='dot'+(cur.online?' on':'');$('pst').textContent=cur.online?'Online':'Offline';
+  var on=cur.defs.filter(function(x){return cur.values[x.key]}).length;
+  $('chips').innerHTML='<span class="chip"><b>'+on+'</b> / '+cur.defs.length+' switches on</span><span class="chip">Movie group: <b>'+esc(cur.info.movieGroup||'not set')+'</b></span>';
+}
+function paintGroup(){var g=cur.info.movieGroup;$('mgcur').textContent=g||'Not set';$('mgrm').style.display=g?'':'none'}
+function paint(d,full){cur=d;paintHead();paintToggles();paintGroup();if(full)paintTexts();preview()}
+
+/* ----- login ----- */
+function enterPanel(){
+  return sapi('GET').then(function(x){
+    if(!x.ok){showLogin(x.d.error||'Login failed.');return}
+    try{sessionStorage.setItem('dragonPanel',JSON.stringify({n:sNum,t:sTok}));localStorage.setItem('dragonNum',sNum)}catch(e){}
+    $('loginBox').style.display='none';$('panel').style.display='block';paint(x.d,true);
+  }).catch(function(){smsg('Could not reach the server.','err')});
+}
+function requestKey(){
+  var n=$('sn').value.replace(/\D/g,'');
+  if(n.length<9){smsg('Enter a valid number with country code.','err');return}
+  sNum=n;var b=$('sreq');b.disabled=true;b.textContent='Sending…';smsg('');
+  req('POST','/code/login/request',{number:n}).then(function(x){
+    b.disabled=false;b.textContent='Send login key to WhatsApp';
+    if(!x.ok){smsg(x.d.error||'Failed.','err');return}
+    $('sentTo').textContent='+'+n;step(2);cooldown();$('sk').value='';$('sk').focus();toast('Key sent to your WhatsApp ✓','ok');
+  }).catch(function(){b.disabled=false;b.textContent='Send login key to WhatsApp';smsg('Could not reach the server.','err')});
+}
+$('sreq').onclick=requestKey;
+$('sresend').onclick=function(){requestKey()};
+$('sback').onclick=function(){step(1);smsg('')};
+$('sn').onkeydown=function(e){if(e.key==='Enter')requestKey()};
+$('sk').oninput=function(){
+  var v=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,8);
+  this.value=v.length>4?v.slice(0,4)+'-'+v.slice(4):v;
+};
+$('sk').onkeydown=function(e){if(e.key==='Enter')$('sl').onclick()};
+$('sl').onclick=function(){
+  var k=$('sk').value.replace(/[^A-Za-z0-9]/g,'');
+  if(k.length<8){smsg('Enter the 8-character key from WhatsApp.','err');return}
+  var b=$('sl');b.disabled=true;b.textContent='Checking…';smsg('');
+  req('POST','/code/login/verify',{number:sNum,key:k}).then(function(x){
+    b.disabled=false;b.textContent='Open settings';
+    if(!x.ok){smsg(x.d.error||'Failed.','err');return}
+    sTok=x.d.token;sAdm='';enterPanel();
+  }).catch(function(){b.disabled=false;b.textContent='Open settings';smsg('Could not reach the server.','err')});
+};
+$('sadm').onclick=function(){
+  var n=$('sn').value.replace(/\D/g,''),k=$('sak').value;
+  if(n.length<9||!k){smsg('Enter your number above and the admin key.','err');return}
+  sNum=n;sAdm=k;sTok='';enterPanel();
+};
+$('logout').onclick=function(){showLogin('')};
+if(SET){try{
+  var last=localStorage.getItem('dragonNum');if(last)$('sn').value=last;
+  var sv=JSON.parse(sessionStorage.getItem('dragonPanel')||'null');
+  if(sv&&sv.n&&sv.t){sNum=sv.n;sTok=sv.t;$('sn').value=sNum;enterPanel()}
+}catch(e){}}
+
+/* ----- interactions ----- */
+$('tabs').onclick=function(e){
+  var b=e.target.closest?e.target.closest('.tab'):null;if(!b)return;
+  ['tg','tx','mg'].forEach(function(t){$('tab-'+t).style.display=t===b.getAttribute('data-t')?'block':'none'});
+  [].forEach.call(document.querySelectorAll('.tab'),function(x){x.classList.toggle('on',x===b)});
+};
+$('flt').oninput=function(){filt=this.value;if(cur)paintToggles()};
+function save(changes,okMsg,full,revert){
+  return sapi('POST',{number:sNum,changes:changes}).then(function(x){
+    if(authFail(x))return;
+    if(!x.ok){if(revert)revert();toast(x.d.error||'Save failed.','err');return}
+    paint(x.d,!!full);toast(okMsg||'Saved ✓','ok');
+  }).catch(function(){if(revert)revert();toast('Could not reach the server.','err')});
+}
+$('list').onclick=function(e){
+  var bulk=e.target.closest?e.target.closest('button[data-all]'):null;
+  if(bulk){
+    var on=bulk.getAttribute('data-all')==='1',ch={};
+    groupOf(bulk.getAttribute('data-g')).forEach(function(x){ch[x.key]=on});
+    return save(ch,on?'All switched on ✓':'All switched off ✓',false);
+  }
+  var b=e.target.closest?e.target.closest('.tg'):null;if(!b)return;
+  var k=b.getAttribute('data-k'),on2=!b.classList.contains('on'),ch2={};ch2[k]=on2;
+  b.classList.toggle('on',on2);
+  save(ch2,'Saved ✓',false,function(){b.classList.toggle('on',!on2)});
+};
+$('texts').oninput=preview;
+$('texts').onclick=function(e){
+  var b=e.target.closest?e.target.closest('button[data-act]'):null;if(!b)return;
+  var f=b.closest('.fld'),k=f.getAttribute('data-k'),ch={};
+  ch[k]=b.getAttribute('data-act')==='reset'?'':f.querySelector('.in').value;
+  save(ch,'Saved ✓ — the bot uses it right away',true);
+};
+$('mgset').onclick=function(){
+  var l=$('mglink').value.trim();
+  if(!/chat\.whatsapp\.com\//i.test(l)){toast('Enter a valid group invite link.','err');return}
+  var b=$('mgset');b.disabled=true;b.textContent='Joining…';
+  req('POST','/code/moviegroup',{number:sNum,link:l}).then(function(x){
+    b.disabled=false;b.textContent='Set movie group';
+    if(authFail(x))return;
+    if(!x.ok){toast(x.d.error||'Failed.','err');return}
+    $('mglink').value='';paint(x.d,false);toast('Movie group set ✓','ok');
+  }).catch(function(){b.disabled=false;b.textContent='Set movie group';toast('Could not reach the server.','err')});
+};
+$('mgrm').onclick=function(){save({CLEAR_MOVIE_GROUP:true},'Movie group removed',false)};
+setInterval(function(){
+  if(!SET||!cur||$('panel').style.display==='none')return;
+  sapi('GET').then(function(x){if(authFail(x))return;if(x.ok){cur.online=x.d.online;cur.info=x.d.info;paintHead();paintGroup()}}).catch(function(){});
+},20000);
+
+/* ---------- status + analyzer ---------- */
+function refresh(){
+  var t0=performance.now();
+  fetch('/analytics',{cache:'no-store'}).then(function(r){return r.json()}).then(function(a){
+    var ms=Math.round(performance.now()-t0);
+    $('dot').className='dot on';$('pill').textContent=a.bots+(a.bots===1?' bot':' bots')+' online · '+ms+' ms';
+    cnt('a-total',a.total);cnt('a-rpm',a.rpm);cnt('a-uniq',a.unique);
+    $('a-avg').textContent=a.avgMs+' ms';cnt('a-bots',a.bots);$('a-up').textContent=up(a.uptime);
+    var max=a.top.length?a.top[0].count:1;
+    $('top').innerHTML=a.top.length?a.top.map(function(t){return'<div><small>'+esc(t.path)+' <b>'+t.count+'</b></small><div class="bar"><i style="width:'+Math.max(4,t.count/max*100)+'%"></i></div></div>'}).join(''):'<small>No data yet</small>';
+    var keys=Object.keys(a.byStatus),sum=keys.reduce(function(s,k){return s+a.byStatus[k]},0)||1;
+    $('codes').innerHTML=keys.length?keys.map(function(k){return'<div><small class="s'+k[0]+'">'+k+' <b>'+a.byStatus[k]+'</b></small><div class="bar"><i style="width:'+Math.max(4,a.byStatus[k]/sum*100)+'%"></i></div></div>'}).join(''):'<small>No data yet</small>';
+    $('recent').innerHTML=a.recent.length?a.recent.map(function(r){var d=new Date(r.t);return'<tr><td>'+d.toLocaleTimeString()+'</td><td>'+esc(r.m)+'</td><td>'+esc(r.p)+'</td><td class="s'+String(r.s)[0]+'">'+r.s+'</td><td>'+r.ms+'</td></tr>'}).join(''):'<tr><td colspan="5">No requests yet</td></tr>';
+  }).catch(function(){$('dot').className='dot';$('pill').textContent='Offline'});
+}
+refresh();setInterval(refresh,5000);
 
 /* ---------- animation helpers ---------- */
 function showCode(c){
