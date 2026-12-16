@@ -57,6 +57,9 @@ h3{font-size:13px;color:var(--mut);margin-bottom:8px}
 label{display:block;font-size:13px;color:var(--mut);margin-bottom:6px}
 input,textarea{width:100%;padding:14px 16px;border-radius:14px;border:1px solid var(--edge);background:rgba(8,4,10,.7);color:var(--ice);font:600 17px/1.2 'Poppins',sans-serif;letter-spacing:.06em;outline:none;transition:border-color .2s,box-shadow .2s}
 textarea{letter-spacing:0;font-size:14px;line-height:1.5;resize:vertical}
+select{width:100%;padding:14px 16px;border-radius:14px;border:1px solid var(--edge);background:rgba(8,4,10,.85);color:var(--ice);font:600 15px 'Poppins',sans-serif;outline:none;appearance:none;-webkit-appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--gold) 50%),linear-gradient(135deg,var(--gold) 50%,transparent 50%);background-position:calc(100% - 22px) 50%,calc(100% - 16px) 50%;background-size:6px 6px;background-repeat:no-repeat}
+select:focus{border-color:var(--fire);box-shadow:0 0 0 4px rgba(255,90,31,.18)}
+select option{background:#1a0d17;color:#fff}
 input:focus,textarea:focus{border-color:var(--fire);box-shadow:0 0 0 4px rgba(255,90,31,.18),0 0 24px rgba(255,90,31,.25)}
 input::placeholder,textarea::placeholder{color:#6f5a55;font-weight:400;letter-spacing:0}
 button{position:relative;overflow:hidden;width:100%;margin-top:12px;padding:14px 18px;border:0;border-radius:14px;cursor:pointer;font:700 15px 'Poppins',sans-serif;letter-spacing:.05em;color:#1a0904;background:linear-gradient(110deg,var(--gold),var(--fire) 50%,var(--red));background-size:200% 100%;box-shadow:0 10px 30px -8px rgba(255,90,31,.7);transition:transform .15s,box-shadow .2s,background-position .5s}
@@ -232,6 +235,11 @@ footer small{display:block;margin-top:6px;opacity:.7}
       <div class="cmd"><b>.yt &lt;name / link&gt;</b><span>YouTube video or audio in any quality</span></div>
       <div class="cmd"><b>.mb &lt;movie&gt;</b><span>MovieBox search → trailer</span></div>
       <div class="cmd"><b>.sendmovie &lt;link&gt; &lt;name&gt;</b><span>One shot: full movie straight to a group (owner)</span></div>
+      <div class="cmd"><b>.hela &lt;movie&gt;</b><span>HelaSub: Sinhala-sub movies, pick quality / subtitle</span></div>
+      <div class="cmd"><b>.anime &lt;name&gt;</b><span>Anime search + episode download</span></div>
+      <div class="cmd"><b>.kick .add .promote .demote</b><span>Group management (admins)</span></div>
+      <div class="cmd"><b>.mute .unmute .hidetag .link</b><span>Group lock, hidden tag, invite link</span></div>
+      <div class="cmd"><b>.lang en | sing | si</b><span>Change bot language (or from the web panel)</span></div>
       <div class="cmd"><b>.apk &lt;app&gt;</b><span>Search &amp; download APKMody apps</span></div>
       <div class="cmd"><b>.send &lt;movie&gt;</b><span>Post poster + file to the movie group (owner)</span></div>
       <div class="cmd"><b>.setting</b><span>Number-reply settings menu in WhatsApp (owner)</span></div>
@@ -402,8 +410,9 @@ function paintTexts(){
   var h='';
   cur.texts.forEach(function(t){
     var v=cur.values[t.key]||'',big=t.key==='MOVIE_CAPTION';
-    h+='<div class="fld" data-k="'+t.key+'"><b>'+esc(t.label)+'</b><small>'+esc(t.hint)+'</small>'+
-      (big?'<textarea class="in" rows="5" placeholder="default">'+esc(v)+'</textarea>':'<input class="in" type="text" value="'+esc(v)+'" placeholder="default" autocomplete="off" style="letter-spacing:0;font-size:15px">')+
+    var ctl=big?'<textarea class="in" rows="5" placeholder="default">'+esc(v)+'</textarea>':'<input class="in" type="text" value="'+esc(v)+'" placeholder="default" autocomplete="off" style="letter-spacing:0;font-size:15px">';
+    if(t.options){ctl='<select class="in" aria-label="'+esc(t.label)+'">'+t.options.map(function(o){return'<option value="'+esc(o[0])+'"'+(o[0]===v?' selected':'')+'>'+esc(o[1])+'</option>'}).join('')+'</select>'}
+    h+='<div class="fld" data-k="'+t.key+'"><b>'+esc(t.label)+'</b><small>'+esc(t.hint)+'</small>'+ctl+
       '<div class="row"><button class="sm" data-act="save">Save</button><button class="btn2 sm" data-act="reset">Reset to default</button></div></div>';
   });
   $('texts').innerHTML=h;
