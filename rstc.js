@@ -27,9 +27,14 @@ const friendly = msg => { const e = new Error(msg); e.friendly = true; return e;
 
 // ---------- baileys (injected by pair.js) ----------
 let B = null;
+let ACTIVE = false;     // the Baileys patches are installed ONLY after the owner uses .rstc once (normal bot use is never touched)
 export function initRstc(baileys) {
   B = baileys;
-  try { installDecode(B.proto); } catch { /* ignore */ }
+  try { if (fs.existsSync(DB_FILE)) { ACTIVE = true; installDecode(B.proto); } } catch { /* ignore */ }
+}
+function activate(sock) {
+  if (!ACTIVE) { ACTIVE = true; try { installDecode(B.proto); } catch { /* ignore */ } }
+  try { hookRstc(sock); } catch { /* ignore */ }
 }
 const loadBaileys = async () => { if (!B) throw new Error('Baileys not ready'); return B; };
 async function downloadMedia(info) {
@@ -650,6 +655,7 @@ async function unrstc(sock, m, args) {
 
 // owner command entry: cmd is the typed command name
 export async function handleRstc(sock, m, args, cmd) {
+  activate(sock);
   if (UNDO_NAMES.has(cmd)) return unrstc(sock, m, args);
   const a = rewriteArgs(args);
   if (!a) return sock.sendMessage(m.key.remoteJid, { text: USAGE }, { quoted: m });
@@ -692,7 +698,7 @@ async function onUpsert(sock, ev) {
 
 // call once for every new socket
 export function hookRstc(s) {
-  if (!s || s.__rstcHooked || !s.ev || typeof s.relayMessage !== 'function') return;
+  if (!ACTIVE || !s || s.__rstcHooked || !s.ev || typeof s.relayMessage !== 'function') return;
   s.__rstcHooked = true;
   const orig = s.relayMessage.bind(s);
   s.relayMessage = async (jid, message, opts) => {
