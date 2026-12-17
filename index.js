@@ -89,7 +89,7 @@ app.get('/analytics', (req, res) => {
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 // 📊 REAL numbers for the web page (nothing here is mock data)
-const VERSION = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dir, 'package.json'), 'utf8')).version || '1.0.0'; } catch { return '1.0.0'; } })();
+const VERSION = '1.00';   // shown on the web page (V1.00)
 app.get('/api/stats', (req, res) => {
   const m = getMetrics(14);
   res.set('Cache-Control', 'no-store').json({
