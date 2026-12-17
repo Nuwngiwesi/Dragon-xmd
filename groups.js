@@ -1,5 +1,5 @@
 // ============================================================
-//  DRAGON XMD  |  groups.js  -  group management commands
+//  MINU XMD  |  groups.js  -  group management commands
 // ============================================================
 import { t } from './lang.js';
 
