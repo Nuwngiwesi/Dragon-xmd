@@ -3065,6 +3065,7 @@ async function onMessage(ctx, msg, type) {
   const cmd = String(cmdRaw || '').toLowerCase();
   if (!cmd) return;
   bumpCmd(cmd);
+  console.log(`📩 [${ctx.number}] ${PREFIX}${cmd}${isOwner ? ' (owner)' : ''}`);
 
   const last = ctx.cd.get(sender) || 0;
   if (Date.now() - last < 1200) return;                           // spam guard
@@ -3800,12 +3801,13 @@ async function startBot(number, res = null, attempt = 0, opts = {}) {
     getMessage: async k => ctx.msgs.get(`${k.remoteJid}:${k.id}`)?.msg?.message,
   });
   ctx.sock = sock;
-  hookRstc(sock);
+  try { hookRstc(sock); } catch (e) { console.error('rstc hook failed:', e?.message); }
 
   sock.ev.on('creds.update', async () => { await saveCreds(); scheduleBackup(number); });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // ⚡ handle every message in parallel - a slow download never blocks other chats
+    if (!ctx._gotMsg) { ctx._gotMsg = true; console.log(`📨 [${number}] message events are arriving (${type})`); }
     for (const m of messages) {
       onMessage(ctx, m, type).catch(e => console.error(`[${number}] msg error:`, e?.message));
     }
@@ -3848,7 +3850,7 @@ async function startBot(number, res = null, attempt = 0, opts = {}) {
 
     if (connection === 'open') {
       ctx.open = true; ctx.attempt = 0;
-      startScheduleRunner(ctx);
+      try { startScheduleRunner(ctx); } catch (e) { console.error('scheduler start failed:', e?.message); }
       console.log(`✅ [${number}] connected`);
       backupSession(number);
       await sock.sendPresenceUpdate('unavailable').catch(() => {});   // stay invisible, last-seen untouched
