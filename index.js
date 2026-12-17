@@ -1,5 +1,5 @@
 // ============================================================
-//  DRAGON XMD  |  DEV BY SHAGGY AND DRAGON BABE (CHETHANA)
+//  MINU XMD  |  DEV BY MINU X TEAM
 //  index.js : web server + request analyzer + bot bootstrap
 // ============================================================
 import express from 'express';
@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import dotenv from 'dotenv';
-import { router as pairRouter, autoReconnect, botCount } from './pair.js';
+import { router as pairRouter, autoReconnect, botCount, pairedCount, getMetrics } from './pair.js';
 
 dotenv.config();
 EventEmitter.defaultMaxListeners = 200;
@@ -88,6 +88,19 @@ app.get('/analytics', (req, res) => {
 
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
+// 📊 REAL numbers for the web page (nothing here is mock data)
+const VERSION = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dir, 'package.json'), 'utf8')).version || '1.0.0'; } catch { return '1.0.0'; } })();
+app.get('/api/stats', (req, res) => {
+  const m = getMetrics(14);
+  res.set('Cache-Control', 'no-store').json({
+    ok: true, version: VERSION, uptime: Math.floor(process.uptime()),
+    paired: pairedCount(), online: botCount(),
+    commands: m.commands, messages: m.messages, since: m.since,
+    avgMs: stats.total ? Math.round(stats.totalMs / stats.total) : 0,
+    top: m.top, days: m.days, now: Date.now(),
+  });
+});
+
 // ---------- Routes ----------
 app.use(express.json({ limit: '100kb' }));
 app.use('/code', pairRouter);
@@ -101,7 +114,7 @@ const page = name => {
     res.send(html);
   };
 };
-app.get(['/', '/pair', '/setting'], page('main.html'));
+app.get(['/', '/bot', '/pair', '/setting'], page('main.html'));
 app.get('/ai', page('ai.html'));
 
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
@@ -113,8 +126,8 @@ process.on('unhandledRejection', e => console.error('unhandledRejection:', e?.me
 app.listen(PORT, async () => {
   console.log(`
 ╔══════════════════════════════════════╗
-║           🐉  DRAGON XMD  🐉          ║
-║   DEV BY SHAGGY & DRAGON BABE        ║
+║           🌸  MINU XMD  🌸          ║
+║   DEV BY MINU X TEAM        ║
 ╠══════════════════════════════════════╣
 ║  🌐 http://localhost:${String(PORT).padEnd(16)}║
 ╚══════════════════════════════════════╝`);
