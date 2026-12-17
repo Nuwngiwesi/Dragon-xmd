@@ -1,8 +1,8 @@
 {
-  "name": "dragon-xmd",
-  "version": "1.0.0",
+  "name": "minu-xmd",
+  "version": "2.0.0",
   "type": "module",
-  "description": "DRAGON XMD - WhatsApp movie bot with web pairing | DEV BY SHAGGY AND DRAGON BABE (CHETHANA)",
+  "description": "MINU XMD - WhatsApp movie bot with web pairing | DEV BY MINU X TEAM",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -17,6 +17,8 @@
     "fs-extra": "^11.3.0",
     "mongodb": "^6.10.0",
     "pino": "^9.6.0",
+    "protobufjs": "^7.4.1",
+    "qrcode": "^1.5.4",
     "sharp": "^0.33.5"
   },
   "engines": {
@@ -28,6 +30,9 @@
     "movies",
     "baileys"
   ],
-  "author": "Shaggy And Dragon babe (chethana)",
-  "license": "MIT"
+  "author": "Minu X Team",
+  "license": "MIT",
+  "optionalDependencies": {
+    "ffmpeg-static": "^5.2.0"
+  }
 }
