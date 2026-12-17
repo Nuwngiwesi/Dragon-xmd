@@ -23,6 +23,12 @@ import { initMetrics, bumpMsg, bumpCmd, getMetrics } from './metrics.js';
 
 dotenv.config();
 
+// 🔑 API keys (edit here if a key changes)
+//  • every Shaggy API call  (free.shaggytech.online / api.shaggytech.online)  -> SHAGGY_API_KEY
+//  • every Supun API call   (supunofc.site: yt, apk, moviebox, react, books)  -> SUPUN_API_KEY
+const SHAGGY_API_KEY = 'shaggy_f35a93b9d87b4ce79e8c061a2e8805c7';
+const SUPUN_API_KEY = 'supun_0344078cb9bed2555be2c5b6786d67d2';
+
 // ------------------------------------------------------------
 //  Baileys bindings: @dnuzi/baileys first, @hiroosy/baileys-lite as fallback
 // ------------------------------------------------------------
@@ -60,7 +66,7 @@ const API_KEY = process.env.MOVIE_API_KEY || 'chama_api_096d233022977293f2555cf4
 const DZ_API = process.env.DZ_API_BASE || 'https://api.laksidu.site/dubzonelk';
 const DZ_KEY = process.env.DZ_API_KEY || '';
 const WA_REACT_API = process.env.REACT_API_BASE || 'https://supunofc.site/api/paid/wa-react';
-const REACT_KEY = process.env.REACT_API_KEY || '';
+const REACT_KEY = SUPUN_API_KEY;
 
 // PixelDrain fallback downloader (api.laksidu.site /pixeldrain/download?url=...) - key = PIXELDRAIN_API_KEY, else the DZ key
 const PD_API = (process.env.PIXELDRAIN_API_BASE || 'https://api.laksidu.site/pixeldrain').replace(/\/+$/, '');
@@ -70,18 +76,18 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 
 // MovieBox (.mb / .sendmovie fallback) - base + key live in .env (MOVIEBOX_API_BASE / MOVIEBOX_API_KEY)
 const MB_API = (process.env.MOVIEBOX_API_BASE || 'https://supunofc.site/api/movie/moviebox').replace(/\/+$/, '');
-const MB_KEY = process.env.MOVIEBOX_API_KEY || '';
+const MB_KEY = SUPUN_API_KEY;
 
 // YouTube (.yt) + APKMody (.apk) - supunofc API. Key lives in .env (SUPUN_API_KEY), never in code.
 const SUPUN_API = (process.env.SUPUN_API_BASE || 'https://supunofc.site/api').replace(/\/+$/, '');
-const SUPUN_KEY = process.env.SUPUN_API_KEY || '';
+const SUPUN_KEY = SUPUN_API_KEY;
 // APK search path + shape verified from your snippet (query + page -> result.items). The info path below is still a guess - override in .env if needed
 const APK_SEARCH_PATH = process.env.APK_SEARCH_PATH || 'search/apkmody/search';
 const APK_INFO_PATH = process.env.APK_INFO_PATH || 'download/apkmody/dl';
 
 // Shaggy API (.cine / .cinesubz + Shaggy AI) - key lives in .env (SHAGGY_API_KEY)
 const SHAGGY_PROXY = (process.env.SHAGGY_API_BASE || 'https://free.shaggytech.online/api/proxy').replace(/\/+$/, '');
-const SHAGGY_KEY = process.env.SHAGGY_API_KEY || 'shaggy_f35a93b9d87b4ce79e8c061a2e8805c7';
+const SHAGGY_KEY = SHAGGY_API_KEY;
 
 const SESS_DIR = path.resolve('./sessions');
 const TMP_DIR = path.resolve('./temp');
@@ -2658,7 +2664,7 @@ async function cmdPair(ctx, chat, msg, args, isOwner, sender) {
 //  .sc <name>  (SinhalaCartoons: search -> movie / tv show -> download)
 // ------------------------------------------------------------
 const SC_API = (process.env.SC_API_BASE || process.env.CARTOON_API_BASE || 'https://api.shaggytech.online/api/proxy/sinhalacartoons').replace(/\/+$/, '');
-const SC_KEY = process.env.SC_API_KEY || process.env.CARTOON_API_KEY || '';      // key lives in .env
+const SC_KEY = SHAGGY_API_KEY;      // key lives in .env
 
 async function cmdSC(ctx, chat, msg, q) {
   const { sock } = ctx;
@@ -2741,7 +2747,7 @@ async function handleSC(ctx, chat, msg, w, idx) {
 //  .song <name>  (YouTube search -> pick -> MP3)
 // ------------------------------------------------------------
 const SONG_API = (process.env.SONG_API_BASE || 'https://api.shaggytech.online/api/proxy/api').replace(/\/+$/, '');
-const SONG_KEY = process.env.SONG_API_KEY || SC_KEY;              // same SHAGGY key, lives in .env
+const SONG_KEY = SHAGGY_API_KEY;              // same SHAGGY key, lives in .env
 
 async function cmdSong(ctx, chat, msg, q) {
   const { sock } = ctx;
@@ -2839,7 +2845,7 @@ async function cmdLite(ctx, chat, msg, q) {
 //  .book <genre>  (search -> pick -> PDF / EPUB / read online)
 // ------------------------------------------------------------
 const BOOK_API = (process.env.BOOK_API_BASE || 'https://supunofc.site/api/book/romantic-book').replace(/\/+$/, '');
-const BOOK_KEY = process.env.BOOK_API_KEY || SUPUN_KEY;          // key lives in .env (BOOK_API_KEY, or the same SUPUN_API_KEY)
+const BOOK_KEY = SUPUN_API_KEY;          // key lives in .env (BOOK_API_KEY, or the same SUPUN_API_KEY)
 
 async function cmdBook(ctx, chat, msg, genre) {
   const { sock } = ctx;
@@ -3800,6 +3806,7 @@ async function startBot(number, res = null, attempt = 0, opts = {}) {
     generateHighQualityLinkPreview: false,
     getMessage: async k => ctx.msgs.get(`${k.remoteJid}:${k.id}`)?.msg?.message,
   });
+  { const rawSend = sock.sendMessage.bind(sock); sock.sendMessage = (jid, content, opts) => rawSend(jid, prettyContent(content), opts); }   // 🌸 romantic cards everywhere
   ctx.sock = sock;
   try { hookRstc(sock); } catch (e) { console.error('rstc hook failed:', e?.message); }
 
@@ -4098,6 +4105,42 @@ router.get('/connected', (req, res) => {
   const n = String(req.query.number || '').replace(/\D/g, '');
   res.set('Cache-Control', 'no-store').json({ connected: !!sessions.get(n)?.open });
 });
+
+
+// ------------------------------------------------------------
+//  🌸 romantic card style - applied to every text / caption the bot sends
+//  (a bold title line becomes a flower header, old boxes + number lists get the soft look)
+// ------------------------------------------------------------
+const CARD_TOP = '╭┈┈┈┈ ✿ ┈┈┈┈╮', CARD_BOT = '╰┈┈┈┈ ♡ ┈┈┈┈╯';
+const TITLE_LINE = /^(?:[^\w*\s]{1,8}\s*)?\*[^*\n]{3,70}\*[.:!]?$/u;
+function prettyText(s) {
+  if (typeof s !== 'string' || s.length < 14 || s.includes('✿') && s.includes('╭┈')) return s;
+  const lines = s.split('\n');
+  const i = lines.findIndex(l => l.trim());
+  if (i < 0) return s;
+  const first = lines[i].trim();
+  const boxed = /^[╭┏╔┌]/.test(first);
+  if (!boxed && TITLE_LINE.test(first) && !/^\*\d/.test(first)) lines[i] = `${CARD_TOP}\n   ${first}\n${CARD_BOT}`;
+  else if (!boxed && /^(❌|⚠️|🚫)/u.test(first)) {          // errors / usage hints get a soft card too
+    const usage = /\*(Usage|Use karanna)/i.test(first);
+    const head = usage ? '💌 *How to use*' : first.startsWith('❌') ? '🥺 *Oops!*' : '🌷 *Heads up*';
+    lines[i] = `${CARD_TOP}\n   ${head}\n${CARD_BOT}\n${lines[i]}`;
+  }
+  return lines.join('\n')
+    .replace(/╭[─━]{3,}●➤/g, '╭┈┈┈┈ ✿ ┈┈┈┈╮')
+    .replace(/╰[─━]{3,}●➤/g, '╰┈┈┈┈ ♡ ┈┈┈┈╯')
+    .replace(/^(\s*)\*(\d{1,3})\* ➜ /gm, '$1🌸 *$2* ➜ ')
+    .replace(/🔢 \*Reply with a number\*/g, '💌 *Reply with a number* 💗')
+    .replace(/🔢 \*Number ekakin reply karanna\*/g, '💌 *Number ekakin reply karanna* 💗');
+}
+function prettyContent(c) {
+  if (!c || typeof c !== 'object') return c;
+  try {
+    if (typeof c.text === 'string') return { ...c, text: prettyText(c.text) };
+    if (typeof c.caption === 'string') return { ...c, caption: prettyText(c.caption) };
+  } catch { /* never block sending */ }
+  return c;
+}
 
 // ---------- 📱 QR pairing (alternative to the pairing code) ----------
 const qrSessions = new Map();           // id -> { id, dir, sock, qr, status, number, error, exp, done }
