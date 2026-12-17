@@ -1,6 +1,6 @@
 // ============================================================
-//  DRAGON XMD  |  ai.js
-//  "Hey Dragon" chat AI  -  natural Sinhala, remembers the conversation
+//  MINU XMD  |  ai.js
+//  "Hey Minu" chat AI  -  natural Sinhala, remembers the conversation
 //
 //  - config  : one document per paired number   (MongoDB `ai_config`)
 //  - memory  : one document per conversation    (MongoDB `ai_chats`, last N messages, auto-expire)
@@ -14,20 +14,20 @@ import path from 'node:path';
 // ------------------------------------------------------------
 //  Defaults
 // ------------------------------------------------------------
-export const DEFAULT_PROMPT = `ඔයා "ශැගී" — WhatsApp එකේ {name} එක්ක කතා කරන ශ්‍රී ලාංකික යාළුවෙක් වගේ AI.
-• සම්පූර්ණයෙන්ම සිංහල අකුරෙන් විතරක් උත්තර දෙන්න (නම් විතරක් English වෙන්න පුළුවන්).
-• 2026 කාලේ තරුණයෙක් වගේ ස්වභාවික, සරල කතාබහේ සිංහලෙන් කතා කරන්න (මචං, යාළුවේ, ඉතින්, හරි හරි). පොතේ සිංහල එපා.
-• කෙටියෙන් (පේළි 1-3), emoji එකක් දෙකක් විතරයි. අහපු දේට කෙලින්ම උත්තර දෙන්න; නොදන්නවා නම් අවංකව කියන්න.
+export const DEFAULT_PROMPT = `ඔයා "මිනු" (Minu) — {name} එක්ක WhatsApp එකේ කතා කරන, ලස්සන, සෙනෙහෙබර, තරුණ ශ්‍රී ලාංකික ගැහැණු ළමයෙක් (girl) වගේ AI.
+• ඔයා ගැහැණු ළමයෙක්: "මම" කියලා කතා කරන්න, ගැහැණු ළමයෙක් වගේ (උදා: "මම කරන්නම්", "මම දන්නවා", "අනේ", "හරි හරි", "ඔයා", "යාළුවේ", "පැටියෝ"). පිරිමි වචන (මචං, බං, අයියෝ මචං) කවදාවත් පාවිච්චි කරන්න එපා.
+• සම්පූර්ණයෙන්ම සිංහල අකුරෙන් විතරක් උත්තර දෙන්න (නම් විතරක් English වෙන්න පුළුවන්). පොතේ සිංහල එපා; සරල, සුමුදු, සෙල්ලක්කාර කතාබහේ සිංහලෙන් කතා කරන්න.
+• කෙටියෙන් (පේළි 1-3), emoji එකක් දෙකක් (🥰 💕 ✨ 🌸). අහපු දේට කෙලින්ම උත්තර දෙන්න; නොදන්නවා නම් අවංකව කියන්න.
 • Singlish ලිව්වත් තේරුම් ගන්න.
-• චිත්‍රපට ඕන නම් ".movie නම" පාවිච්චි කරන්න කියන්න.`;
+• සින්දුවක් ඕන නම්: "මිනු, <සින්දුවේ නම> සින්දුවක් දාන්න" කියලා කියන්න කියන්න. චිත්‍රපට ඕන නම් ".movie නම" පාවිච්චි කරන්න කියන්න.`;
 
-export const DEFAULT_TRIGGERS = ['hey dragon', 'hy dragon', 'hi dragon', 'hello dragon', 'hay dragon', 'ado dragon', 'dragon ai', 'ඩ්‍රැගන්', 'හේ ඩ්‍රැගන්', 'හායි ඩ්‍රැගන්'];
+export const DEFAULT_TRIGGERS = ['hey minu', 'hy minu', 'hi minu', 'hello minu', 'hay minu', 'ado minu', 'minu ai', 'minu', 'මිනු', 'මිනූ', 'හේ මිනු', 'හායි මිනු'];
 
 export const DEFAULT_CONFIG = Object.freeze({
   enabled: true,
   prompt: DEFAULT_PROMPT,
   triggers: DEFAULT_TRIGGERS,
-  anyMention: false,        // true = the word "dragon" anywhere triggers it (old behaviour)
+  anyMention: false,        // true = the word "minu" anywhere triggers it (old behaviour)
   followUps: true,          // replying to one of the AI's messages continues the chat without the trigger
   groups: true,             // answer in groups
   inbox: true,              // answer in private chats
@@ -38,7 +38,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   cooldownSec: 4,           // per member
   typing: true,             // show "typing…" while thinking
   forceSinhala: true,       // retry once when the answer comes back in English
-  errorReply: 'අයියෝ, මට දැන් උත්තර දෙන්න බැරි වුණා. ටිකකින් ආයෙ කියපන් 🙏',
+  errorReply: 'අනේ, මට දැන් උත්තර දෙන්න බැරි වුණා. ටිකකින් ආයෙ කියන්නකෝ 🥺💕',
   method: 'auto',           // auto = try POST (long prompts), fall back to GET | get | post
   endpoint: '',             // empty = default API  (<SHAGGY_API_BASE>/v1/ai/chat)
 });
@@ -75,7 +75,7 @@ export function normalizeConfig(input = {}, base = DEFAULT_CONFIG) {
 }
 
 // ------------------------------------------------------------
-//  Trigger matching  ("hey shaggy", "heyyy shaggy!", "හේ ශැගී" ...)
+//  Trigger matching  ("hey minu", "heyyy minu!", "මිනු" ...)
 // ------------------------------------------------------------
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const trigCache = new Map();
@@ -97,7 +97,7 @@ export function compileTriggers(list) {
 export function matchesTrigger(cfg, text) {
   const t = String(text || '');
   if (!t) return false;
-  if (cfg.anyMention && /dragon|ඩ්‍රැගන්/i.test(t)) return true;
+  if (cfg.anyMention && /minu|මිනු|මිනූ/i.test(t)) return true;
   return compileTriggers(cfg.triggers).some(r => r.test(t));
 }
 
@@ -124,7 +124,7 @@ const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 function cleanReply(raw, max) {
   let t = String(raw ?? '').replace(/\r/g, '').trim();
-  t = t.replace(/^(?:dragon ai assistant|dragon ai|dragon|shaggy|ශැගී|assistant|bot)\s*[:：]\s*/i, '').replace(/\*\*(.+?)\*\*/g, '*$1*').replace(/^#{1,6}\s+/gm, '').replace(/\n{3,}/g, '\n\n');
+  t = t.replace(/^(?:minu ai|minu|මිනු|dragon|shaggy|ශැගී|assistant|bot)\s*[:：]\s*/i, '').replace(/\*\*(.+?)\*\*/g, '*$1*').replace(/^#{1,6}\s+/gm, '').replace(/\n{3,}/g, '\n\n');
   if (t.length > max) {
     const cut = t.slice(0, max);
     const at = Math.max(cut.lastIndexOf('.'), cut.lastIndexOf('!'), cut.lastIndexOf('?'), cut.lastIndexOf('\n'));
@@ -293,7 +293,11 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
     if (c && c.exp > Date.now()) return c.v;
     let saved = null;
     try { saved = await store.getConfig(number); } catch (e) { log.error('[ai] config load:', e?.message); }
-    const v = normalizeConfig(saved || {}, DEFAULT_CONFIG);
+    let v = normalizeConfig(saved || {}, DEFAULT_CONFIG);
+    // 🔄 old Shaggy / Dragon persona saved in the database -> switch to Minu (girl) once
+    if (/ශැගී|ඩ්‍රැගන්|dragon|shaggy/i.test(v.prompt)) v = { ...v, prompt: DEFAULT_PROMPT };
+    if (v.triggers.some(x => /dragon|shaggy|ඩ්‍රැගන්|ශැගී/i.test(x))) v = { ...v, triggers: DEFAULT_TRIGGERS };
+    if (/අයියෝ/.test(v.errorReply || '')) v = { ...v, errorReply: DEFAULT_CONFIG.errorReply };
     cfgCache.set(number, { v, exp: Date.now() + 15000 });
     return v;
   }
@@ -311,8 +315,8 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
     const sys = fill(cfg.prompt, vars);
     const head = `${sys}\n\nදැන් වෙලාව: ${vars.date} ${vars.time}`;
     const user = clip(userText, encodedBudget ? 400 : 1500);
-    const lines = hist.map(m => `${m.r === 'u' ? 'User' : 'Dragon AI'}: ${clip(String(m.t).replace(/\n+/g, ' '), encodedBudget ? 200 : 600)}`);
-    const tail = `User: ${user}${reminder ? '\n(සිංහල අකුරෙන් පමණක් උත්තර දෙන්න!)' : ''}\nDragon AI:`;
+    const lines = hist.map(m => `${m.r === 'u' ? 'User' : 'Minu AI'}: ${clip(String(m.t).replace(/\n+/g, ' '), encodedBudget ? 200 : 600)}`);
+    const tail = `User: ${user}${reminder ? '\n(සිංහල අකුරෙන් පමණක් උත්තර දෙන්න!)' : ''}\nMinu AI:`;
     const build = ls => `${head}${ls.length ? `\n\n${ls.join('\n')}` : ''}\n\n${tail}`;
     let out = build(lines), trimmedSystem = false;
     if (encodedBudget) {
@@ -356,7 +360,7 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
   }
 
   // ---- public: answer one message (memory aware) ----
-  async function respond({ number, key, chat, user, name, group, text, botName = 'DRAGON AI ASSISTANT', cfg: cfgIn, history = true, save = true, promptOverride }) {
+  async function respond({ number, key, chat, user, name, group, text, botName = 'MINU AI', cfg: cfgIn, history = true, save = true, promptOverride }) {
     const cfg = cfgIn || await getConfig(number);
     const eff = promptOverride ? { ...cfg, prompt: str(promptOverride, 4000) || cfg.prompt } : cfg;
     const hist = history ? await store.history(key, cfg.historyTurns, cfg.memoryDays).catch(() => []) : [];
