@@ -1,5 +1,5 @@
 // ============================================================
-//  DRAGON XMD  |  extras.js
+//  MINU XMD  |  extras.js
 //  System / media / tools / admin / AI / downloader commands
 //  (ported from the SHAGGY switch-case bot to the mv-bot structure)
 //
@@ -11,7 +11,7 @@ const COMMANDS = new Set([
   'alive', 'ping', 'system', 'bots', 'sessions', 'jid', 'owner', 'groupinfo', 'ginfo', 'tagall', 'everyone',
   'sticker', 's', 'toimg', 'toimage', 'calc', 'calculate', 'weather', 'qr', 'qrcode', 'short', 'shorten', 'tinyurl',
   'set', 'adauto', 'addauto', 'delauto', 'autorep', 'autoreplies', 'reset', 'resetsession', 'restart', 'reboot', 'stop', 'shutdown',
-  'ai', 'chat', 'gpt', 'dragon', 'shaggy', 'gdl', 'gdrive', 'gd', 'ytmp3', 'mp3', 'ytmp4', 'mp4', 'ytv', 'yts', 'ytsearch', 'tt2', 'tiktokdl', 'ttsearch',
+  'ai', 'chat', 'gpt', 'minu', 'dragon', 'shaggy', 'gdl', 'gdrive', 'gd', 'ytmp3', 'mp3', 'ytmp4', 'mp4', 'ytv', 'yts', 'ytsearch', 'tt2', 'tiktokdl', 'ttsearch',
 ]);
 export const isExtraCommand = cmd => COMMANDS.has(cmd);
 
@@ -25,6 +25,7 @@ const TRUE = ['true', 'on', '1', 'yes', 'enable'], FALSE = ['false', 'off', '0',
 const safeFile = s => String(s || 'file').replace(/[^a-zA-Z0-9 ._-]/g, '_').slice(0, 60);
 const streamToBuffer = async stream => { const c = []; for await (const x of stream) c.push(x); return Buffer.concat(c); };
 
+const FOOT_BAR = '▰▱▰▱▰▱▰▱▰▱▰▱';
 export async function handleExtras(D) {
   const { ctx, chat, msg, cmd, args, isOwner, sender, p } = D;
   if (!COMMANDS.has(cmd)) return false;
@@ -288,16 +289,16 @@ export async function handleExtras(D) {
     }
 
     // ═════════════ 🤖 AI CHAT (100% Sinhala) ═════════════
-    case 'ai': case 'chat': case 'gpt': case 'dragon': case 'shaggy': {
+    case 'ai': case 'chat': case 'gpt': case 'minu': case 'dragon': case 'shaggy': {
       if (!args.length) { await reply('❌ *කරුණාකර ප්‍රශ්නයක් ලබා දෙන්න!*\n\n*උදා:* `.ai ඔයා කවුද?`'); return true; }
       const q = args.join(' ').slice(0, 500);
       await reply('🤔 *හිතනවා...*');
       try {
-        const prompt = `ඔබ "DRAGON AI ASSISTANT" නම් සුහදශීලී ශ්‍රී ලාංකික WhatsApp සහායකයා. ඔබ නිරන්තරයෙන්ම පිළිතුරු දිය යුත්තේ 100% පිරිසිදු සිංහල භාෂාවෙන් පමණි (සිංහල අකුරු). කිසිම විටෙක ඉංග්‍රීසි, දෙමළ හෝ වෙනත් භාෂාවකින් පිළිතුරු දෙන්න එපා. කෙටියෙන්, සුහදශීලීව, ප්‍රයෝජනවත් ලෙස පිළිතුරු දෙන්න. පරිශීලකයා ඇසූ ප්‍රශ්නය: "${q}"`;
+        const prompt = `ඔබ "MINU AI" නම් සුහදශීලී ශ්‍රී ලාංකික WhatsApp සහායකයා. ඔබ නිරන්තරයෙන්ම පිළිතුරු දිය යුත්තේ 100% පිරිසිදු සිංහල භාෂාවෙන් පමණි (සිංහල අකුරු). කිසිම විටෙක ඉංග්‍රීසි, දෙමළ හෝ වෙනත් භාෂාවකින් පිළිතුරු දෙන්න එපා. කෙටියෙන්, සුහදශීලීව, ප්‍රයෝජනවත් ලෙස පිළිතුරු දෙන්න. පරිශීලකයා ඇසූ ප්‍රශ්නය: "${q}"`;
         const res = await web.get(`${BASE}/v1/ai/chat`, { params: { q: prompt, api_key: KEY }, timeout: 30000 });
         const out = res.data?.result?.result || res.data?.result;
         if (!out || typeof out !== 'string') throw new Error('පිළිතුරක් ලැබුණේ නැත');
-        await reply(`🤖 *DRAGON AI ASSISTANT*\n\n${out}\n\n> ${FT}`);
+        await reply(`🤖 *MINU AI*\n\n${out}\n\n> ${FT}`);
       } catch (e) { await reply(`❌ දෝෂයක්: ${e.message}`); }
       return true;
     }
