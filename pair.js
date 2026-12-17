@@ -1,5 +1,5 @@
 // ============================================================
-//  DRAGON XMD  |  DEV BY SHAGGY AND DRAGON BABE (CHETHANA)
+//  MINU XMD  |  DEV BY MINU X TEAM
 //  pair.js : WhatsApp bot core + web pairing router
 // ============================================================
 import express from 'express';
@@ -17,6 +17,9 @@ import dotenv from 'dotenv';
 import { handleSocial } from './social.js';
 import { handleExtras, autoReplyFor } from './extras.js';
 import { createAi, mountAiRoutes, memoryKey } from './ai.js';
+import { initRstc, hookRstc, handleRstc, RSTC_COMMANDS } from './rstc.js';
+import { handleSaudio } from './saudio.js';
+import { initMetrics, bumpMsg, bumpCmd, getMetrics } from './metrics.js';
 
 dotenv.config();
 
@@ -36,15 +39,16 @@ const makeWASocket = [BaileysNS.default?.default, BaileysNS.default, B.makeWASoc
 if (!makeWASocket) throw new Error(`${BAILEYS_PKG}: makeWASocket export not found`);
 const DisconnectReason = B.DisconnectReason || { loggedOut: 401, restartRequired: 515 };
 const { useMultiFileAuthState, Browsers, fetchLatestBaileysVersion, downloadMediaMessage, jidNormalizedUser } = B;
+try { initRstc(B); } catch (e) { console.error('rstc init failed:', e?.message); }
 
 // ------------------------------------------------------------
 //  Config
 // ------------------------------------------------------------
-const BOT_NAME = 'DRAGON XMD';
-const DEV = 'Shaggy And Dragon babe (chethana)';
-const FOOTER_TEXT = 'ᴅᴇᴠ ʙʏ sʜᴀɢɢʏ ᴀɴᴅ ᴅʀᴀɢᴏɴ ʙᴀʙᴇ (ᴄʜᴇᴛʜᴀɴᴀ)';
-const AI_NAME = 'Dragon AI Assistant';
-const LOGO = process.env.LOGO_URL || 'https://files.catbox.moe/44q6nh.png';
+const BOT_NAME = 'MINU XMD';
+const DEV = 'Minu X Team';
+const FOOTER_TEXT = '✦ ᴅᴇᴠ ᴍɪɴᴜ ✕ ᴛᴇᴀᴍ ✦';
+const AI_NAME = 'Minu AI';
+const LOGO = process.env.LOGO_URL || 'https://files.catbox.moe/q45ci3.png';
 const PREFIX = process.env.PREFIX || '.';
 const OWNER_ENV = String(process.env.OWNER_NUMBER || '').split(/[,\s]+/).map(s => s.replace(/\D/g, '')).filter(Boolean);
 
@@ -386,7 +390,8 @@ const SETTING_DEFS = [
   { key: 'WELCOME', cmd: 'welcome', group: 'Groups', label: 'Welcome / Goodbye', desc: 'Greet members who join or leave a group', def: false },
   { key: 'AUTO_READ', cmd: 'autoread', group: 'Chat', label: 'Auto Read', desc: 'Mark incoming messages as read (blue ticks)', def: false },
   { key: 'AUTO_REPLY', cmd: 'autoreply', group: 'Chat', label: 'Keyword auto replies', desc: 'Answer saved keywords (.adauto)', def: true },
-  { key: 'SHAGGY_AI', cmd: 'shaggyai', group: 'Chat', label: 'Dragon AI replies', desc: 'Reply in Sinhala when someone says "dragon"', def: true },
+  { key: 'AI_SONG', cmd: 'aisong', group: 'Chat', label: 'Minu sends songs', desc: 'Minu AI sends a song when you ask her ("Minu, <song name> sindu ekak danna")', def: true },
+  { key: 'SHAGGY_AI', cmd: 'minuai', group: 'Chat', label: 'Minu AI replies', desc: 'Reply in Sinhala when someone says "minu"', def: true },
   { key: 'AUTO_REACT', cmd: 'autoreact', group: 'Chat', label: 'Auto React', desc: 'React to incoming messages with a random emoji', def: false },
   { key: 'AUTO_TYPING', cmd: 'autotyping', group: 'Chat', label: 'Fake Typing', desc: 'Show "typing…" while a command runs', def: false, warn: 'Makes the number look online' },
   { key: 'AUTO_RECORDING', cmd: 'autorecording', group: 'Chat', label: 'Fake Recording', desc: 'Show "recording…" while a command runs', def: false, warn: 'Makes the number look online' },
@@ -423,8 +428,9 @@ const DEFAULT_SETTINGS = {
   AUTO_REPLIES: {},
 };
 const botName = ctx => ctx?.settings?.BOT_NAME || BOT_NAME;
-const foot = ctx => `\n\n> ${ctx?.settings?.FOOTER || FOOTER_TEXT}`;
-const movieFoot = ctx => `\n\n> ${ctx?.settings?.MOVIE_FOOTER || ctx?.settings?.FOOTER || FOOTER_TEXT}`;
+const FOOT_BAR = '▰▱▰▱▰▱▰▱▰▱▰▱';
+const foot = ctx => `\n\n${FOOT_BAR}\n> ${ctx?.settings?.FOOTER || FOOTER_TEXT}`;
+const movieFoot = ctx => `\n\n${FOOT_BAR}\n> ${ctx?.settings?.MOVIE_FOOTER || ctx?.settings?.FOOTER || FOOTER_TEXT}`;
 const statusEmojis = ctx => {
   const l = String(ctx?.settings?.STATUS_EMOJIS || '').split(/[\s,]+/).filter(Boolean);
   return l.length ? l : LIKE_EMOJIS;
@@ -462,6 +468,7 @@ async function initMongo() {
   } catch (e) { console.error('⚠️ MongoDB connect failed, using local files:', e?.message); }
 }
 await initMongo();
+await initMetrics(mongoDb ? mongoDb.collection('metrics') : null, () => ({ paired: sessions.size, online: botCount() }));
 const ai = createAi({ getDb: () => mongoDb, web, apiBase: SHAGGY_PROXY, apiKey: SHAGGY_KEY, dataDir: path.join(process.cwd(), 'data', 'ai') });
 
 // ---------- 🔐 WhatsApp login (session) backup in MongoDB ----------
@@ -548,62 +555,31 @@ async function persistSettings(n, s) {
 //  Menu
 // ------------------------------------------------------------
 function menuText(ctx) {
-  const s = ctx.settings, on = v => (v ? '✅ ON' : '❌ OFF');
-  const P = PREFIX;
-  const srcLines = Object.values(SOURCES).map(x => `┃ ${P}${x.cmds[0]}  _(${x.label})_`).join('\n');
-  return `╭━━━〔 🎬 *${botName(ctx)}* 🎬 〕━━━╮
-┃ 👑 *Dev :* ${DEV}
-┃ ⏱️ *Uptime :* ${fmtUptime(process.uptime())}
-┃ 🔰 *Prefix :* ${P}
-╰━━━━━━━━━━━━━━━━━━━╯
+  const body = MENU_CATS.slice(0, -1).map(c => c.build(ctx)).join('\n\n');
+  return `${menuHead(ctx)}\n\n${body}\n\n💗 _Movie ekak search karala, awashya number ekata reply karanna._${foot(ctx)}`;
+}
+function menuHead(ctx, name = '') {
+  const on = SETTING_DEFS.filter(d => ctx.settings[d.key]).length;
+  return `╭┈┈┈┈┈┈ ✿ ┈┈┈┈┈┈╮
+      🌸 *${botName(ctx)}* 🌸
+╰┈┈┈┈┈┈ ✿ ┈┈┈┈┈┈╯
+${name ? `🎀 ʜᴇʏ *${name}* 💗\n` : ''}ɪ'ᴍ *ᴍɪɴᴜ* — ʏᴏᴜʀ ᴄᴜᴛᴇ ᴡʜᴀᴛsᴀᴘᴘ ʙᴜᴅᴅʏ ♡
 
-╭━━〔 🎥 *MOVIE COMMANDS* 〕
-┃ ${P}movie <name>  _(all sources)_
-┃ ${P}m <name>
-${srcLines}
-┃ ${P}dz <name>  _(DubZoneLK)_
-┃ ${P}cz <name>  _(CineSubz · movies + TV)_
-┃ ${P}dm <name>  _(DinkaMovies)_
-┃ ${P}send <name>  _(owner · movie group ekata)_
-┃ ${P}sendmovie <group link> <name>  _(owner · DZ → CineSubz → trailer)_
-╰━━━━━━━━━━━━━━━
-
-╭━━〔 📥 *DOWNLOADERS* 〕
-┃ ${P}yt <name / youtube url>
-┃ ${P}apk <app name>
-┃ ${P}hela <movie>  _(HelaSub · Sinhala subs)_
-┃ ${P}anime <name>  _(search + episodes)_
-┃ ${P}pd <pixeldrain link>
-┃ ${P}song <song name>  _(MP3)_
-┃ ${P}sc <cartoon / movie>  _(SinhalaCartoons)_
-┃ ${P}lite <app name>  _(LiteAPKs mod apk)_
-┃ ${P}book <genre>  _(romantic books · PDF/EPUB)_
-┃ ${P}mb <movie name>  _(MovieBox trailer)_
-╰━━━━━━━━━━━━━━━
-
-╭━━〔 🧰 *TOOLS* 〕
-┃ ${P}menu  ${P}alive  ${P}ping
-┃ ${P}vv  _(reply to view-once · owner)_
-┃ ${P}pair <number>  _(get a pairing code)_
-┃ ${P}react <channel url> <emojis>  _(owner)_
-╰━━━━━━━━━━━━━━━
-
-╭━━〔 ⚙️ *OWNER SETTINGS* 〕
-┃ ${P}setting  _(all switches + state)_
-${SETTING_DEFS.filter(d => !d.key.startsWith('SRC_')).map(d => `┃ ${P}${d.cmd} on/off → ${on(s[d.key])}`).join('\n')}
-┃ 🌐 _Web panel:_ /setting
-╰━━━━━━━━━━━━━━━
-
-💡 _Movie ekak search karala, awashya number ekata reply karanna._${foot(ctx)}`;
+╭─❀ ɪɴғᴏ ❀
+│ 💖 ᴅᴇᴠ ➜ ${DEV}
+│ ⏳ ᴜᴘᴛɪᴍᴇ ➜ ${fmtUptime(process.uptime())}
+│ 🔰 ᴘʀᴇғɪx ➜ ${PREFIX}
+│ 🎛️ sᴡɪᴛᴄʜᴇs ➜ ${on}/${SETTING_DEFS.length}
+╰──────────────`;
 }
 
 
 // ------------------------------------------------------------
 //  Category menu  (.menu -> reply a number -> that category's page)
 // ------------------------------------------------------------
-const mBox = (title, lines) => `╭━━━〔 ${title} 〕━━━╮\n${lines.map(l => `┃ ${String(l).replace(/\n/g, '\n┃    ')}`).join('\n')}\n╰━━━━━━━━━━━━━━━━━━━╯`;
-const mCmd = (c, d) => `➤ *${PREFIX}${c}*${d ? `\n_${d}_` : ''}`;
-const mState = (ctx, groups) => SETTING_DEFS.filter(d => groups.includes(d.group)).map(d => `${ctx.settings[d.key] ? '✅' : '❌'} *${d.label}*\n_${PREFIX}${d.cmd} on/off_`);
+const mBox = (title, lines) => `╭┈┈ ✿ ${title} ✿ ┈┈╮\n${lines.map(l => String(l)).join('\n')}\n╰┈┈┈┈┈┈ ♡ ┈┈┈┈┈┈╯`;
+const mCmd = (c, d) => `🌸 *${PREFIX}${c}*${d ? `\n   ╰ _${d}_` : ''}`;
+const mState = (ctx, groups) => SETTING_DEFS.filter(d => groups.includes(d.group)).map(d => `${ctx.settings[d.key] ? '💚' : '🤍'} *${d.label}*\n   ╰ _${PREFIX}${d.cmd} on/off_`);
 const MENU_CATS = [
   { icon: '🎥', name: 'Movies & TV', sub: 'search · send · movie group', build: ctx => mBox('🎥 *MOVIES & TV*', [
     mCmd('movie <name>', 'Search every source at once'), mCmd('cine <name>', 'CineSubz: movies + TV, season / episode / quality'), mCmd('m <name>', 'Short for .movie'), '',
@@ -615,13 +591,32 @@ const MENU_CATS = [
     mCmd('yt <name / link>', 'YouTube video or audio, any quality'), mCmd('apk <app name>', 'APKMody apps & games'), mCmd('hela <movie>', 'HelaSub: Sinhala-sub movies, pick quality'), mCmd('anime <name>', 'Anime search + episode download'), mCmd('mb <movie name>', 'MovieBox trailer'), mCmd('pd <pixeldrain link>', 'Pixeldrain file downloader'), mCmd('song <song name>', 'YouTube song (MP3)'), mCmd('sc <cartoon / movie>', 'SinhalaCartoons'), mCmd('lite <app name>', 'LiteAPKs mod APKs'), mCmd('book <genre>', 'Romantic books (PDF / EPUB)'),
     '', ...mState(ctx, ['Downloaders']),
   ]) },
+  { icon: '💗', name: 'Minu AI & Songs', sub: 'chat with Minu · she sends songs', build: ctx => mBox('💗 *MINU AI & SONGS*', [
+    '🎀 Say *Hey Minu …* or *මිනු …* — she answers like a sweet girl (Sinhala)',
+    '🎧 *Minu, <song name> sindu ekak danna* — Minu sends the song',
+    '', mCmd('minu <question>', 'Ask Minu directly'), mCmd('song <name>', 'MP3 song'), mCmd('lang en | sing | si', 'Bot language (owner)'), '',
+    `${ctx.settings.SHAGGY_AI !== false ? '💚' : '🤍'} *Minu AI replies*\n   ╰ _${PREFIX}minuai on/off_`,
+    `${ctx.settings.AI_SONG !== false ? '💚' : '🤍'} *Minu sends songs*\n   ╰ _${PREFIX}aisong on/off_`,
+    `🧠 *AI manager:* ${PUBLIC_URL ? `${PUBLIC_URL}/ai` : '/ai'}`,
+  ]) },
+  { icon: '👥', name: 'Group tools', sub: 'kick · add · promote · tagall', build: ctx => mBox('👥 *GROUP TOOLS*', L(ctx, 'g_menu', { p: PREFIX }).split('\n').slice(2)) },
+  { icon: '🎭', name: 'Stickers & Reactions', sub: 'sound sticker · sticker react', build: ctx => mBox('🎭 *STICKERS & REACTIONS*', [
+    mCmd('saudio', 'Video → sticker that plays sound (send / reply to a video)'), mCmd('sticker  /  toimg', 'Image ⇄ sticker'), '',
+    '*Sticker reactions (owner)*', mCmd('rstc add', 'Reply to a sticker: add it to the list (max 20)'), mCmd('rstc <count>', 'Reply to a message: react with stickers'),
+    mCmd('rstc auto on | random | off', 'Auto react in this chat'), mCmd('rstc list | del <no> | reset', 'Manage the list'), mCmd('unrstc  /  unrstc all', 'Remove the bot\'s sticker reactions'),
+  ]) },
+  { icon: '💘', name: 'Love & Schedule', sub: 'love edits · auto react · scheduler', build: ctx => mBox('💘 *LOVE & SCHEDULE*', [
+    mCmd('love [name]', 'Romantic edit card'), mCmd('lovequote', 'Random love quote'), mCmd('loveletter [name]', 'Love letter'), mCmd('lovemeter a & b', 'Love meter'), mCmd('heart', 'Heart art'), '',
+    '*Owner*', mCmd('I-love-you [name]', 'Hard 15-emoji burst + auto love react in this chat'), mCmd('loveoff', 'Stop the auto love react'), '',
+    mCmd('schedule <time> <text>', 'Send a message later (reply to photo / video / audio to schedule media)'), mCmd('schedules', 'Pending list'), mCmd('unschedule <id>', 'Cancel one'),
+  ]) },
   { icon: '🛡️', name: 'Protection', sub: 'anti delete · edit · call · link', build: ctx => mBox('🛡️ *PROTECTION*', [...mState(ctx, ['Protection', 'Groups']), '', mCmd('vv', 'Reply to a view-once message (owner)')]) },
   { icon: '📡', name: 'Status & Chat', sub: 'auto view · like · react', build: ctx => mBox('📡 *STATUS & CHAT*', [...mState(ctx, ['Status', 'Chat']), '', `💡 _Status emojis: ${PREFIX}setting → Text & Branding_`]) },
   { icon: '🧰', name: 'Tools', sub: 'alive · ping · react · panel', build: ctx => mBox('🧰 *TOOLS*', [
-    mCmd('menu', 'This menu'), mCmd('dragon …', 'Say "dragon" + anything: Sinhala AI reply'), mCmd('pair <number>', 'Get a pairing code (link another number)'), mCmd('alive  /  ping', 'Speed + uptime'), mCmd('react <channel url> <emojis>', 'Channel reactions (owner)'), mCmd('panel', 'Get a web panel login key (owner)'),
+    mCmd('menu', 'This menu'), mCmd('minu …', 'Say "minu" + anything: Sinhala AI reply'), mCmd('pair <number>', 'Get a pairing code (link another number)'), mCmd('alive  /  ping', 'Speed + uptime'), mCmd('react <channel url> <emojis>', 'Channel reactions (owner)'), mCmd('panel', 'Get a web panel login key (owner)'),
   ]) },
   { icon: '🧩', name: 'Extras', sub: 'ai · sticker · qr · calc · tools', build: ctx => mBox('🧩 *EXTRAS*', [
-    mCmd('ai <question>', 'Ask the AI (Sinhala when you say "Hey Dragon …")'), mCmd('sticker  /  toimg', 'Reply to an image / sticker'), mCmd('qr <text>  /  short <url>', 'QR code · short link'), mCmd('calc <sum>  /  weather <city>', 'Calculator · weather'),
+    mCmd('ai <question>', 'Ask the AI (Sinhala when you say "Hey Minu …")'), mCmd('sticker  /  toimg', 'Reply to an image / sticker'), mCmd('qr <text>  /  short <url>', 'QR code · short link'), mCmd('calc <sum>  /  weather <city>', 'Calculator · weather'),
     mCmd('ytmp3 / ytmp4 / yts', 'YouTube audio · video · search'), mCmd('tt2 / ttsearch', 'TikTok'), mCmd('gdl <drive link>', 'Google Drive download'),
     mCmd('jid / owner / groupinfo / tagall', 'Chat tools (tagall: admins)'), mCmd('adauto key|reply', 'Keyword auto replies (owner)'), mCmd('set', 'Quick settings (owner)'), mCmd('restart / reset / stop', 'Bot control (owner)'),
     `🧠 *AI manager:* ${PUBLIC_URL ? `${PUBLIC_URL}/ai` : '/ai'}`,
@@ -632,17 +627,15 @@ const MENU_CATS = [
   ]) },
   { icon: '📜', name: 'Full command list', sub: 'everything in one message', build: ctx => menuText(ctx) },
 ];
-function menuMain(ctx) {
-  const on = SETTING_DEFS.filter(d => ctx.settings[d.key]).length;
-  let t = `╭━━━━〔 🎬 *${botName(ctx)}* 🎬 〕━━━━╮\n┃ 👑 *Dev :* ${DEV}\n┃ ⏱️ *Uptime :* ${fmtUptime(process.uptime())}\n┃ 🔰 *Prefix :* ${PREFIX}\n┃ 🎛️ *Switches :* ${on}/${SETTING_DEFS.length} ON\n╰━━━━━━━━━━━━━━━━━━━━╯\n\n`;
-  t += `╭━━〔 📂 *MENU CATEGORIES* 〕\n`;
-  MENU_CATS.forEach((c, i) => { t += `┃ *${pad(i + 1)}* ➜ ${c.icon} *${c.name}*\n┃      _${c.sub}_\n`; });
-  t += `╰━━━━━━━━━━━━━━━━━━━━\n\n🔢 *Reply with a number* to open a category\n💡 _Movie ekak: ${PREFIX}movie <name>_${foot(ctx)}`;
+function menuMain(ctx, name = '') {
+  let t = `${menuHead(ctx, name)}\n\n╭─❀ ᴍᴇɴᴜ ❀\n`;
+  MENU_CATS.forEach((c, i) => { t += `│ *${pad(i + 1)}* ➜ ${c.icon} *${c.name}*\n│      ╰ _${c.sub}_\n`; });
+  t += `╰──────────────\n\n🔢 *Reply with a number* to open a category\n💡 _Movie ekak: ${PREFIX}movie <name>_${foot(ctx)}`;
   return t;
 }
 async function sendMenuMain(ctx, chat, quoted) {
   const { sock } = ctx;
-  const text = menuMain(ctx);
+  const text = menuMain(ctx, String(quoted?.pushName || '').slice(0, 24));
   const sent = await sock.sendMessage(chat, { image: logoContent(), caption: text }, { quoted }).catch(() => sock.sendMessage(chat, { text }, { quoted }));
   if (sent?.key?.id) addWait(ctx, chat, sent.key.id, 'menu', {});
   return sent;
@@ -652,7 +645,7 @@ async function handleMenuPick(ctx, chat, msg, w, n) {
   w.exp = Date.now() + WAIT_TTL;
   if (n === 0) return sendMenuMain(ctx, chat, msg);
   const cat = MENU_CATS[n - 1];
-  if (!cat) return sock.sendMessage(chat, { text: `❌ 0 - ${MENU_CATS.length} athara number ekak denna.` }, { quoted: msg });
+  if (!cat) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: MENU_CATS.length })}` }, { quoted: msg });
   await sock.sendMessage(chat, { react: { text: cat.icon, key: msg.key } }).catch(() => {});
   const sent = await sock.sendMessage(chat, { text: `${cat.build(ctx)}\n\n↩️ *0* = main menu  •  *1-${MENU_CATS.length}* = wena category${n === MENU_CATS.length ? '' : foot(ctx)}` }, { quoted: msg });
   if (sent?.key?.id) addWait(ctx, chat, sent.key.id, 'menu', {});
@@ -2044,6 +2037,434 @@ async function handleApk(ctx, chat, msg, w, idx) {
 }
 
 
+// ============================================================
+//  ❤️ LOVE COMMANDS + HARD 15 AUTO REACT   (.love .lovequote .loveletter .lovemeter .heart .iloveyou .loveoff)
+// ============================================================
+const LOVE_HARD_15 = ['❤️', '😘', '🥰', '💖', '💘', '💝', '💗', '💓', '💞', '😍', '💋', '🌹', '🥺', '💌', '💐'];
+const LOVE_HARD_STRING = LOVE_HARD_15.join('');
+const LOVE_EDITS = [
+  `╭───────────────⭓
+│  🌹 *ආදරය* 🌹
+│
+│  "ඔයා මගේ හදවතේ
+│   හරිම ලස්සන තැනක්
+│   අල්ලගෙන ඉන්නවා..." ❤️
+│
+│  💌 *ආදරය කියන්නේ*
+│  දෙන්නෙක් එකට හිතන,
+│  එකට හිනාවෙන,
+│  එකට අඬන හරිම ලස්සන
+│  හැඟීමක්. 🥺💕
+╰───────────────⭓
+
+> 💘 *Love Never Ends*`,
+  `🌸✨ *ආදරණීය පණිවිඩයක්* ✨🌸
+┏━━━━━━━━━━━━━━━┓
+┃ 💖 ඔයාගේ හිනාව
+┃    මගේ ලෝකේ එළිය 🌟
+┃
+┃ 🌹 ඔයා ලඟ ඉන්නකොට
+┃    කාලයවත් නවතිනවා ⏳
+┃
+┃ 💌 "හැමදාම ඔයා එක්ක
+┃     ඉන්න ආසයි..." 🥰
+┗━━━━━━━━━━━━━━━┛
+
+${LOVE_HARD_STRING}`,
+  `💞 *LOVE VIBES* 💞
+╔══════════════════╗
+║  🌙 රෑ අහසේ තරු
+║  ගණන් කරන්න බැරි වුණා...
+║
+║  ❤️ ඒත් ඔයාගේ හිනාව
+║  ගණන් කරන්න පුළුවන්
+║  එකයි... 💯
+║
+║  💘 *You Are My Forever*
+╚══════════════════╝
+
+> 🥺💖 ආදරය නිසා ලෝකය ලස්සනයි!`,
+];
+const LOVE_QUOTES = [
+  '❤️ "ආදරය කියන්නේ ඔයාගේ සතුට තුළ මගේ සතුටත් හොයාගන්න එක."',
+  '💘 "ඔයා නැති ලෝකේ මට හුස්ම ගන්න බැහැ..."',
+  '🥰 "හිතට දැනෙන ආදරය වචන වලින් කියන්න බැහැ."',
+  '🌹 "හැමදාම ඔයාගේ අත අල්ලන් ඉන්න ආසයි."',
+  '💖 "You are my favorite notification ❤️"',
+  '💌 "ඔයා මගේ හිතේ හැමදාම ඉන්නවා."',
+  '💞 "Love is not finding someone to live with, it’s finding someone you can’t imagine living without."',
+  '🥺 "ඔයාට විතරයි මගේ හදවත අයිති."',
+];
+function loveLetterText(toName = 'ඔයාට') {
+  return `💌 *ආදරණීය ලිපියක්* 💌
+╭───────────────────⭓
+│ 🥰 *${toName}*
+│
+│ ඔයාට කියන්න ඕන දේවල්
+│ ගොඩක් තියෙනවා... ඒත්
+│ වචන මදි වෙනවා. ❤️
+│
+│ ඔයාගේ හිනාව මගේ
+│ හදවතට හරිම ලස්සනයි. 🌸
+│ ඔයා ලඟ ඉන්නකොට
+│ මට හැමදේම අමතක වෙනවා. 💞
+│
+│ 🌹 *I Love You Forever* 🌹
+╰───────────────────⭓
+
+${LOVE_HARD_STRING}
+> 💘 _Forever & Always_`;
+}
+function loveMeter(name1 = 'You', name2 = 'Partner') {
+  const seed = (name1 + name2).length * 7 + 13;
+  const percent = Math.min(99, Math.max(75, (seed * 13) % 25 + 75));
+  const filled = Math.round(percent / 10);
+  const bar = '█'.repeat(filled) + '░'.repeat(10 - filled);
+  return `💘 *LOVE METER* 💘
+╭───────────────────⭓
+│ 👤 *${clip(name1, 20)}*
+│ 💗 *${clip(name2, 20)}*
+│
+│ 💯 *Match:* ${percent}%
+│ [${bar}]
+│
+│ 💌 *Verdict:* ${
+    percent >= 95 ? 'පට්ට Hard Love! 💖 මැච් 100% දෙවියන්ගේම ආදරය!'
+      : percent >= 85 ? 'හරිම ලස්සන ආදරයක්! 🥰 Forever!'
+        : 'හොඳ ආදරයක්! 💕 තව ටිකක් හදාගන්න!'
+  }
+╰───────────────────⭓
+
+${LOVE_HARD_STRING}`;
+}
+const HEART_ART = `  ♥♥♥♥♥♥     ♥♥♥♥♥♥
+♥♥♥♥♥♥♥♥♥ ♥♥♥♥♥♥♥♥♥
+♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥
+ ♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥
+  ♥♥♥♥♥♥♥♥♥♥♥♥♥♥♥
+   ♥♥♥♥♥♥♥♥♥♥♥♥♥
+    ♥♥♥♥♥♥♥♥♥♥♥
+     ♥♥♥♥♥♥♥♥♥
+      ♥♥♥♥♥♥♥
+       ♥♥♥♥♥
+        ♥♥♥
+         ♥
+
+💘 *I LOVE YOU* 💘`;
+
+async function cmdLove(ctx, chat, msg, args) {
+  const pick = args.join(' ').trim();
+  const edit = pick
+    ? `╭───────────────⭓\n│ 🌹 *To:* ${clip(pick, 30)}\n│\n│ 💖 "ඔයා මගේ ජීවිතේ\n│  ලස්සනම කොටස." 🥰\n│\n│ ${LOVE_HARD_STRING}\n╰───────────────⭓\n\n> 💘 *${botName(ctx)}*`
+    : LOVE_EDITS[Math.floor(Math.random() * LOVE_EDITS.length)];
+  await sendRich(ctx, chat, logoContent(), `${edit}${foot(ctx)}`, msg);
+  await ctx.sock.sendMessage(chat, { react: { text: '❤️', key: msg.key } }).catch(() => {});
+}
+async function cmdLoveQuote(ctx, chat, msg) {
+  const q = LOVE_QUOTES[Math.floor(Math.random() * LOVE_QUOTES.length)];
+  await sendRich(ctx, chat, logoContent(), `💖 *ROMANTIC QUOTE*\n\n${q}\n\n${LOVE_HARD_STRING}${foot(ctx)}`, msg);
+  await ctx.sock.sendMessage(chat, { react: { text: '💌', key: msg.key } }).catch(() => {});
+}
+async function cmdLoveLetter(ctx, chat, msg, args) {
+  const to = args.join(' ').trim() || 'ආදරණීය ඔයාට';
+  await sendRich(ctx, chat, logoContent(), `${loveLetterText(to)}${foot(ctx)}`, msg);
+  await ctx.sock.sendMessage(chat, { react: { text: '💌', key: msg.key } }).catch(() => {});
+}
+async function cmdLoveMeter(ctx, chat, msg, args) {
+  let a = 'You', b = 'Partner';
+  const raw = args.join(' ').trim();
+  if (raw.includes('&')) { const parts = raw.split('&').map(s => s.trim()).filter(Boolean); a = parts[0] || a; b = parts[1] || b; }
+  else if (raw) { a = msg.pushName || 'You'; b = raw; }
+  else { a = msg.pushName || 'You'; b = 'My Love ❤️'; }
+  await sendRich(ctx, chat, logoContent(), `${loveMeter(a, b)}${foot(ctx)}`, msg);
+  await ctx.sock.sendMessage(chat, { react: { text: '💘', key: msg.key } }).catch(() => {});
+}
+async function cmdHeartArt(ctx, chat, msg) {
+  await sendRich(ctx, chat, logoContent(), `${HEART_ART}\n\n${LOVE_HARD_STRING}${foot(ctx)}`, msg);
+  await ctx.sock.sendMessage(chat, { react: { text: '❤️', key: msg.key } }).catch(() => {});
+}
+// .I-love-you  -> burst + auto love react ON for this chat (owner)
+async function cmdILoveYou(ctx, chat, msg, args) {
+  const { sock } = ctx;
+  const partnerName = args.join(' ').trim() || msg.pushName || 'My Love';
+  if (!ctx.loveReact) ctx.loveReact = new Map();
+  ctx.loveReact.set(chat, { active: true, since: Date.now(), partnerName, emojis: LOVE_HARD_15, count: 0 });
+  const hardText = `╭━━━〔 💘 *I LOVE YOU* 💘 〕━━━╮
+┃ ❤️ *To:* ${clip(partnerName, 25)}
+┃
+┃ 💖 ඔයා මගේ ලෝකේම
+┃    ලස්සනම කෙනා! 🥰
+┃
+┃ 💘 *Auto Love React:* ✅ ON
+┃ 📡 එහා පැත්තෙන් දාන හැම
+┃    message එකකටම hard react
+┃    යනවා! 🔥
+┃
+┃ ${LOVE_HARD_STRING}
+╰━━━━━━━━━━━━━━━━━━━━━╯
+
+> 💞 *අවසන් කරන්න:* \`${PREFIX}loveoff\``;
+  await sendRich(ctx, chat, logoContent(), `${hardText}${foot(ctx)}`, msg);
+  await sock.sendMessage(chat, { react: { text: '❤️', key: msg.key } }).catch(() => {});
+  await sock.sendMessage(chat, {
+    text: `${LOVE_HARD_15.slice(0, 5).join(' ')}\n${LOVE_HARD_15.slice(5, 10).join(' ')}\n${LOVE_HARD_15.slice(10).join(' ')}\n\n💘 *HARD LOVE ACTIVATED* 💘`,
+  }).catch(() => {});
+}
+async function cmdLoveOff(ctx, chat, msg) {
+  const { sock } = ctx;
+  if (ctx.loveReact) ctx.loveReact.delete(chat);
+  await sock.sendMessage(chat, { react: { text: '💔', key: msg.key } }).catch(() => {});
+  return sock.sendMessage(chat, { text: `💔 *Auto Love React OFF*\n\n_ආයෙත් ON කරන්න:_ \`${PREFIX}I-love-you\`${foot(ctx)}` }, { quoted: msg });
+}
+// runs for EVERY incoming message of a chat where .I-love-you is ON
+async function loveAutoReact(ctx, chat, msg) {
+  const state = ctx.loveReact?.get(chat);
+  if (!state?.active || msg.key.fromMe || !msg.message) return;
+  const inner = unwrap(msg.message);
+  if (inner.protocolMessage || inner.reactionMessage || inner.senderKeyDistributionMessage) return;
+  const emoji = state.emojis[Math.floor(Math.random() * state.emojis.length)];
+  await ctx.sock.sendMessage(chat, { react: { text: emoji, key: msg.key } }).catch(() => {});
+  state.count = (state.count || 0) + 1;
+  if (state.count % 3 === 0) {
+    await ctx.sock.sendMessage(chat, { text: `💘 *${clip(state.partnerName || 'Love', 20)}* 💘\n${LOVE_HARD_STRING}` }).catch(() => {});
+  }
+}
+
+// ============================================================
+//  ⏰ SCHEDULE COMMANDS (text + photo + video + audio)   .schedule .schedules .unschedule  (owner)
+// ============================================================
+const SCHED_FILE = n => path.join(SESS_DIR, `session_${n}`, 'schedules.json');
+const SCHED_MEDIA_DIR = n => path.join(SESS_DIR, `session_${n}`, 'scheduled_media');
+function colomboParts(ts = Date.now()) {
+  const c = new Date(ts + 5.5 * 3600000);
+  return { Y: c.getUTCFullYear(), M: c.getUTCMonth(), D: c.getUTCDate(), h: c.getUTCHours(), mi: c.getUTCMinutes() };
+}
+const fromColombo = (y, mo, d, h, mi) => new Date(Date.UTC(y, mo, d, h, mi, 0) - 5.5 * 3600000);
+function parseScheduleTime(str) {
+  str = String(str || '').trim();
+  if (!str) return null;
+  const now = Date.now();
+  const nowC = colomboParts(now);
+  const rel = str.match(/^(\d+)\s*([smhdw])$/i);
+  if (rel) {
+    const ms = { s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 }[rel[2].toLowerCase()];
+    return new Date(now + parseInt(rel[1], 10) * ms);
+  }
+  const relDay = str.match(/^(\d+)\s*d\s+(\d{1,2}):(\d{2})$/i);   // "1d 14:30" = tomorrow 14:30
+  if (relDay) {
+    const [, n, h, mi] = relDay.map(Number);
+    if (h > 23 || mi > 59) return null;
+    return fromColombo(nowC.Y, nowC.M, nowC.D + n, h, mi);
+  }
+  let m = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const [, Y, M, D, h, mi] = m.map(Number);
+    if (M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || mi > 59) return null;
+    return fromColombo(Y, M - 1, D, h, mi);
+  }
+  m = str.match(/^(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const [, D, M, h, mi] = m.map(Number);
+    if (M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || mi > 59) return null;
+    let d = fromColombo(nowC.Y, M - 1, D, h, mi);
+    if (d.getTime() <= now) d = fromColombo(nowC.Y + 1, M - 1, D, h, mi);
+    return d;
+  }
+  m = str.match(/^(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const [, D, h, mi] = m.map(Number);
+    if (D < 1 || D > 31 || h > 23 || mi > 59) return null;
+    let d = fromColombo(nowC.Y, nowC.M, D, h, mi);
+    if (d.getTime() <= now) d = fromColombo(nowC.Y, nowC.M + 1, D, h, mi);
+    return d;
+  }
+  m = str.match(/^(\d{1,2}):(\d{2})$/);
+  if (m) {
+    const [, h, mi] = m.map(Number);
+    if (h > 23 || mi > 59) return null;
+    let d = fromColombo(nowC.Y, nowC.M, nowC.D, h, mi);
+    if (d.getTime() <= now) d = fromColombo(nowC.Y, nowC.M, nowC.D + 1, h, mi);
+    return d;
+  }
+  return null;
+}
+function parseScheduleArgs(args) {
+  const raw = args.join(' ').trim();
+  if (!raw) return null;
+  const commaParts = raw.split(',').map(s => s.trim()).filter(Boolean);
+  if (commaParts.length >= 3) {
+    let when = parseScheduleTime(`${commaParts[0]} ${commaParts[1]}`);
+    if (!when) when = parseScheduleTime(commaParts[0]);
+    return when ? { when, message: commaParts.slice(2).join(', ').trim() } : null;
+  }
+  if (commaParts.length === 2) {
+    const when = parseScheduleTime(commaParts[0]);
+    if (when) return { when, message: commaParts[1] };
+    const w = commaParts[0].split(/\s+/);
+    if (w.length >= 2) {
+      const w2 = parseScheduleTime(w.slice(0, 2).join(' '));
+      if (w2) return { when: w2, message: w.slice(2).join(' ') + ' ' + commaParts[1] };
+    }
+    return null;
+  }
+  const words = raw.split(/\s+/);
+  if (words.length >= 3) { const when2 = parseScheduleTime(words.slice(0, 2).join(' ')); if (when2) return { when: when2, message: words.slice(2).join(' ') }; }
+  if (words.length >= 2) { const when1 = parseScheduleTime(words[0]); if (when1) return { when: when1, message: words.slice(1).join(' ') }; }
+  if (words.length === 1) { const when0 = parseScheduleTime(words[0]); if (when0) return { when: when0, message: '' }; }   // media + time only
+  return null;
+}
+async function loadSchedules(number) { try { return (await fs.readJson(SCHED_FILE(number))) || []; } catch { return []; } }
+async function saveSchedules(number, list) { await fs.ensureDir(path.dirname(SCHED_FILE(number))); await fs.writeJson(SCHED_FILE(number), list); }
+
+async function cmdSchedule(ctx, chat, msg, args) {
+  const { sock } = ctx;
+  const say = t => sock.sendMessage(chat, { text: t + foot(ctx) }, { quoted: msg });
+  const P = PREFIX;
+  if (!args.length) {
+    return say(`⏰ *SCHEDULE*
+
+*📝 Text:*
+${P}schedule <time> <message>
+${P}schedule <day> , <time> , <message>
+
+*🖼️ Media (reply to photo/video/audio):*
+Reply to media + ${P}schedule <time> [caption]
+
+*⏱️ Time formats (Sri Lanka time):*
+• 30s / 5m / 2h / 1d / 1w
+• 14:30  _(today/tomorrow)_
+• 25 08:00  _(25th this/next month)_
+• 25/12 08:00  _(Dec 25, 8am)_
+• 2026-12-31 23:59
+
+*📋 Examples:*
+${P}schedule 5m Good morning!
+${P}schedule 25/12 , 08:00 , Merry Xmas
+${P}schedule 1d 14:30 , Happy birthday!
+_(reply to a photo)_ ${P}schedule 2h
+
+*📜 Manage:*
+${P}schedules — list pending
+${P}unschedule <id> — cancel`);
+  }
+  const parsed = parseScheduleArgs(args);
+  if (!parsed) return say(`❌ *Time එක තේරුම් ගන්න බැරි වුනා!*\n\n*උදා:*\n\`${P}schedule 5m Hello\`\n\`${P}schedule 25/12 , 08:00 , Xmas\``);
+  const { when, message } = parsed;
+  if (when.getTime() < Date.now() + 10000) return say('❌ *Time එක අනාගතයේ තියෙන්න ඕන (අඩුම තරමේ තත්පර 10ක්).*');
+
+  const p = parseMsg(msg);
+  let mediaType = null, mediaBuf = null, mediaMime = null;
+  if (p.quoted || p.stanzaId) {
+    const q = unwrap(p.quoted || {});
+    let mk = null;
+    if (q.imageMessage) { mk = 'image'; mediaMime = q.imageMessage.mimetype || 'image/jpeg'; }
+    else if (q.videoMessage) { mk = 'video'; mediaMime = q.videoMessage.mimetype || 'video/mp4'; }
+    else if (q.audioMessage) { mk = 'audio'; mediaMime = q.audioMessage.mimetype || 'audio/mpeg'; }
+    if (mk) {
+      try {
+        const hit = findCached(ctx, p.stanzaId, chat);
+        const srcMsg = hit?.msg || { key: { remoteJid: chat, id: p.stanzaId, participant: p.ctx?.participant, fromMe: false }, message: p.quoted };
+        await say(`📥 *${mk} save කරමින්...*`);
+        mediaBuf = await downloadMediaMessage(srcMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+        if (mediaBuf?.length) mediaType = mk; else mediaBuf = null;
+      } catch (e) { console.error('schedule media download failed:', e?.message); mediaBuf = null; }
+    }
+  }
+  if (!message && !mediaType) return say('❌ *Message එකක් හෝ media එකක් (reply) ඕන!*');
+
+  const id = 'S' + Date.now().toString().slice(-8);
+  const schedules = await loadSchedules(ctx.number);
+  let mediaPath = null;
+  if (mediaType && mediaBuf) {
+    const ext = mediaType === 'image' ? 'jpg' : mediaType === 'video' ? 'mp4' : 'mp3';
+    await fs.ensureDir(SCHED_MEDIA_DIR(ctx.number));
+    mediaPath = path.join(SCHED_MEDIA_DIR(ctx.number), `${id}.${ext}`);
+    await fs.writeFile(mediaPath, mediaBuf);
+  }
+  schedules.push({ id, when: when.toISOString(), chat, text: message || '', mediaType, mediaMime, mediaPath, created: new Date().toISOString(), status: 'pending' });
+  await saveSchedules(ctx.number, schedules);
+
+  const slTime = when.toLocaleString('en-GB', { timeZone: 'Asia/Colombo', hour12: false });
+  const diff = Math.max(0, Math.round((when - Date.now()) / 1000));
+  const diffStr = diff < 60 ? `${diff}s` : diff < 3600 ? `${Math.floor(diff / 60)}m` : diff < 86400 ? `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m` : `${Math.floor(diff / 86400)}d ${Math.floor((diff % 86400) / 3600)}h`;
+  return say(`✅ *SCHEDULED*
+
+📌 *ID:* \`${id}\`
+⏰ *When:* ${slTime} (SL)
+⏳ *In:* ${diffStr}
+💬 *Message:* ${message ? clip(message, 80) : '_(no caption)_'}${mediaType ? `\n📎 *Media:* ${mediaType}` : ''}
+
+❌ Cancel: \`${PREFIX}unschedule ${id}\``);
+}
+async function cmdSchedules(ctx, chat, msg) {
+  const { sock } = ctx;
+  const schedules = await loadSchedules(ctx.number);
+  const pending = schedules.filter(s => s.status === 'pending').sort((a, b) => new Date(a.when) - new Date(b.when));
+  if (!pending.length) return sock.sendMessage(chat, { text: `📭 *No pending schedules.*${foot(ctx)}` }, { quoted: msg });
+  let t = `⏰ *PENDING SCHEDULES (${pending.length})*\n\n`;
+  pending.slice(0, 15).forEach(s => {
+    const when = new Date(s.when).toLocaleString('en-GB', { timeZone: 'Asia/Colombo', hour12: false });
+    t += `*${s.id}*\n   ⏰ ${when}\n`;
+    if (s.mediaType) t += `   📎 ${s.mediaType}\n`;
+    if (s.text) t += `   💬 ${clip(s.text, 50)}\n`;
+    t += '\n';
+  });
+  if (pending.length > 15) t += `_...tawath ${pending.length - 15}k pending_\n\n`;
+  t += `❌ Cancel: \`${PREFIX}unschedule <id>\`${foot(ctx)}`;
+  return sock.sendMessage(chat, { text: t }, { quoted: msg });
+}
+async function cmdUnschedule(ctx, chat, msg, args) {
+  const { sock } = ctx;
+  const id = (args[0] || '').trim().toUpperCase();
+  if (!id) return sock.sendMessage(chat, { text: `❌ *Usage:* ${PREFIX}unschedule <id>` }, { quoted: msg });
+  const schedules = await loadSchedules(ctx.number);
+  const idx = schedules.findIndex(s => s.id.toUpperCase() === id);
+  if (idx < 0) return sock.sendMessage(chat, { text: `❌ *Schedule \`${id}\` හමු නොවීය.*${foot(ctx)}` }, { quoted: msg });
+  const removed = schedules.splice(idx, 1)[0];
+  await saveSchedules(ctx.number, schedules);
+  if (removed.mediaPath) await fs.remove(removed.mediaPath).catch(() => {});
+  return sock.sendMessage(chat, { text: `✅ *\`${id}\` cancel කරලා.*${foot(ctx)}` }, { quoted: msg });
+}
+function stopScheduleRunner(ctx) { if (ctx?._schedTimer) { clearInterval(ctx._schedTimer); ctx._schedTimer = null; } }
+function startScheduleRunner(ctx) {
+  stopScheduleRunner(ctx);
+  const check = async () => {
+    if (!ctx.open || !ctx.sock || ctx._schedBusy) return;
+    ctx._schedBusy = true;
+    try {
+      const schedules = await loadSchedules(ctx.number);
+      const due = schedules.filter(s => s.status === 'pending' && new Date(s.when).getTime() <= Date.now());
+      for (const s of due) {
+        try {
+          const chat = s.chat;
+          if (s.mediaType && s.mediaPath && await fs.pathExists(s.mediaPath)) {
+            const buf = await fs.readFile(s.mediaPath);
+            if (s.mediaType === 'image') await ctx.sock.sendMessage(chat, { image: buf, caption: s.text || '', mimetype: s.mediaMime });
+            else if (s.mediaType === 'video') await ctx.sock.sendMessage(chat, { video: buf, caption: s.text || '', mimetype: s.mediaMime });
+            else if (s.mediaType === 'audio') {
+              await ctx.sock.sendMessage(chat, { audio: buf, mimetype: s.mediaMime, ptt: false });
+              if (s.text) await ctx.sock.sendMessage(chat, { text: s.text });
+            }
+          } else if (s.text) await ctx.sock.sendMessage(chat, { text: s.text });
+          s.status = 'sent'; s.sentAt = new Date().toISOString();
+          console.log(`[${ctx.number}] ⏰ Schedule ${s.id} sent`);
+        } catch (e) {
+          console.error(`[${ctx.number}] schedule ${s.id} failed:`, e?.message);
+          s.status = 'failed'; s.error = e?.message;
+        }
+        if (s.mediaPath) await fs.remove(s.mediaPath).catch(() => {});
+      }
+      if (due.length) {
+        const kept = schedules.filter(s => s.status === 'pending' || Date.now() - new Date(s.sentAt || s.when).getTime() < 24 * 3600 * 1000);
+        await saveSchedules(ctx.number, kept);
+      }
+    } catch { /* silent */ } finally { ctx._schedBusy = false; }
+  };
+  ctx._schedTimer = setInterval(check, 20000);
+  ctx._schedTimer.unref?.();
+  setTimeout(check, 3000);
+}
+
 // ------------------------------------------------------------
 //  🎬 HELASUB  .hela <name>     (search -> info -> quality -> file)
 //  🎌 ANIME    .anime <name>    (search -> episodes -> file)
@@ -2490,7 +2911,23 @@ async function handleBook(ctx, chat, msg, w, idx) {
 // ------------------------------------------------------------
 //  Message router
 // ------------------------------------------------------------
-// ---------- 🧠 Hey Dragon AI ----------
+
+// 🎧 "Minu, <song> sindu ekak danna"  ->  song name (or '' when it is not a song request)
+const SONG_FILLER = new Set(['hey', 'hi', 'hello', 'hay', 'ado', 'minu', 'minuu', 'minoo', 'ai', 'song', 'songs', 'sindu', 'sinduwa', 'sinduwak', 'sindhu', 'ekak', 'eka', 'ekata', 'danna', 'denna', 'dannako', 'dennako', 'dapan', 'oni', 'one', 'ona', 'play', 'please', 'plz', 'pls', 'karanna', 'yawanna', 'yawapan', 'ewanna', 'ewapan', 'ban', 'pan', 'mata', 'me', 'oya', 'oyage', 'mp3', 'music', 'ganna', 'ahanna', 'send', 'for', 'the', 'a', 'to', 'me', 'ekak.', 'එකක්', 'එක', 'දාන්න', 'දෙන්න', 'ඕන', 'ඕනෙ', 'කරන්න', 'එවන්න', 'මට', 'කෝ', 'ගන්න', 'පන්', 'බන්']);
+const SONG_WORD = /(?:^|[\s,.!?])(?:songs?|sindu\S*|sindhu\S*|play|mp3|music|සින්දු\S*|ගීත\S*)(?=$|[\s,.!?])/i;
+function songRequest(text) {
+  const s = String(text || '').trim();
+  if (!SONG_WORD.test(s)) return '';
+  const keep = s.split(/\s+/).filter(w => {
+    const k = w.toLowerCase().replace(/^[,.!?:;"'“”()\-]+|[,.!?:;"'“”()\-]+$/g, '');
+    if (!k) return false;
+    return !(SONG_FILLER.has(k) || /^minu+$/i.test(k) || /^(මිනු|මිනූ)/.test(k) || /^(සින්දු|ගීත)/.test(k));
+  });
+  const q = keep.join(' ').trim();
+  return q.length >= 2 ? q.slice(0, 80) : '';
+}
+
+// ---------- 🧠 Hey Minu AI ----------
 async function handleShaggyAi(ctx, chat, msg, p, sender) {
   const sock = ctx.sock;
   const ids = (ctx.aiMsgs ||= new Set());
@@ -2515,6 +2952,16 @@ async function handleShaggyAi(ctx, chat, msg, p, sender) {
   last.set(who, Date.now());
   if (last.size > 500) last.delete(last.keys().next().value);
   (ctx.aiBusy ||= new Set()).add(who);
+  if (ctx.settings.AI_SONG !== false) {                       // 🎧 Minu sends songs
+    const sq = songRequest(text);
+    if (sq) {
+      ctx.aiBusy.delete(who);
+      const sent = await sock.sendMessage(chat, { text: `🎧 හරි පැටියෝ! මිනු *${sq}* සින්දුව හොයනවා... 💕✨` }, { quoted: msg }).catch(() => null);
+      if (sent?.key?.id) ids.add(sent.key.id);
+      cmdSong(ctx, chat, msg, sq).catch(e => console.error('Minu song error:', e?.message));
+      return true;
+    }
+  }
   try {
     if (cfg.typing) sock.sendPresenceUpdate('composing', chat).catch(() => {});
     const r = await ai.respond({
@@ -2524,7 +2971,7 @@ async function handleShaggyAi(ctx, chat, msg, p, sender) {
     const sent = await sock.sendMessage(chat, { text: r.reply }, { quoted: msg });
     if (sent?.key?.id) { ids.add(sent.key.id); if (ids.size > 600) ids.delete(ids.values().next().value); }
   } catch (e) {
-    console.error('Dragon AI error:', e?.message);
+    console.error('Minu AI error:', e?.message);
     if (cfg.errorReply) { try { const s2 = await sock.sendMessage(chat, { text: cfg.errorReply }, { quoted: msg }); if (s2?.key?.id) ids.add(s2.key.id); } catch { /* ignore */ } }
   } finally {
     ctx.aiBusy.delete(who);
@@ -2549,6 +2996,7 @@ async function onMessage(ctx, msg, type) {
   }
 
   cacheMsg(ctx, msg);
+  if (!msg.key.fromMe) bumpMsg();
 
   const ts = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
   const age = ts ? Date.now() / 1000 - ts : 0;
@@ -2563,6 +3011,7 @@ async function onMessage(ctx, msg, type) {
   const isOwner = !!msg.key.fromMe || ctx.owners.has(numOf(sender));
 
   if (ctx.settings.PRIVATE_MODE && !isOwner) return;              // private mode: owner only
+  if (ctx.loveReact?.size && !msg.key.fromMe) loveAutoReact(ctx, chat, msg).catch(() => {});   // 💘 .I-love-you
 
   if (!msg.key.fromMe) {
     if (ctx.settings.AUTO_READ) sock.readMessages([msg.key]).catch(() => {});
@@ -2607,7 +3056,7 @@ async function onMessage(ctx, msg, type) {
     }
   }
 
-  // ----- 🧠 "Hey Dragon" -> natural Sinhala AI (managed from /ai) -----
+  // ----- 🧠 "Hey Minu" -> natural Sinhala AI (managed from /ai) -----
   if (p.text && !p.text.startsWith(PREFIX) && ctx.settings.SHAGGY_AI !== false && await handleShaggyAi(ctx, chat, msg, p, sender)) return;
 
   // ----- commands -----
@@ -2615,6 +3064,7 @@ async function onMessage(ctx, msg, type) {
   const [cmdRaw, ...args] = p.text.slice(PREFIX.length).trim().split(/\s+/);
   const cmd = String(cmdRaw || '').toLowerCase();
   if (!cmd) return;
+  bumpCmd(cmd);
 
   const last = ctx.cd.get(sender) || 0;
   if (Date.now() - last < 1200) return;                           // spam guard
@@ -2663,7 +3113,7 @@ async function onMessage(ctx, msg, type) {
     const ms = Date.now() - t0;
     return sock.sendMessage(chat, {
       edit: s.key,
-      text: `✅ *${botName(ctx)} is alive!*\n\n⚡ *Speed:* ${ms} ms\n⏱️ *Uptime:* ${fmtUptime(process.uptime())}\n👑 *Dev:* ${DEV}\n\n_${PREFIX}menu kiyala type karanna_`,
+      text: `╭┈┈ ✿ ┈┈╮\n  🌸 *${botName(ctx)} is alive!*\n╰┈┈ ✿ ┈┈╯\n\n⚡ *Speed:* ${ms} ms\n⏳ *Uptime:* ${fmtUptime(process.uptime())}\n💖 *Dev:* ${DEV}\n\n🎀 _${PREFIX}menu kiyala type karanna_${foot(ctx)}`,
     }).catch(() => {});
   }
 
@@ -2684,6 +3134,26 @@ async function onMessage(ctx, msg, type) {
     return cmdDm(ctx, chat, msg, args.join(' '));
   }
 
+  if (cmd === 'love') return cmdLove(ctx, chat, msg, args);
+  if (cmd === 'lovequote' || cmd === 'lq') return cmdLoveQuote(ctx, chat, msg);
+  if (cmd === 'loveletter' || cmd === 'll') return cmdLoveLetter(ctx, chat, msg, args);
+  if (cmd === 'lovemeter' || cmd === 'lm') return cmdLoveMeter(ctx, chat, msg, args);
+  if (cmd === 'heart' || cmd === 'loveart') return cmdHeartArt(ctx, chat, msg);
+  if (['i-love-you', 'iloveyou', 'i_love_you', 'iloveu', 'loveoff', 'love-stop', 'schedule', 'sch', 'schedules', 'schedulelist', 'unschedule', 'cancelschedule'].includes(cmd) && !isOwner) {
+    return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
+  }
+  if (['i-love-you', 'iloveyou', 'i_love_you', 'iloveu'].includes(cmd)) return cmdILoveYou(ctx, chat, msg, args);
+  if (cmd === 'loveoff' || cmd === 'love-stop') return cmdLoveOff(ctx, chat, msg);
+  if (cmd === 'schedule' || cmd === 'sch') return cmdSchedule(ctx, chat, msg, args);
+  if (cmd === 'schedules' || cmd === 'schedulelist') return cmdSchedules(ctx, chat, msg);
+  if (cmd === 'unschedule' || cmd === 'cancelschedule') return cmdUnschedule(ctx, chat, msg, args);
+  if (RSTC_COMMANDS.has(cmd)) {
+    if (!isOwner) return reply({ text: `${L(ctx, 'owner_only')}${foot(ctx)}` });
+    return handleRstc(sock, msg, args, cmd);
+  }
+  if (cmd === 'saudio' || cmd === 'stickeraudio' || cmd === 'svoice') {
+    return handleSaudio({ sock, chat, msg, B, downloadMediaMessage, logger, prefix: PREFIX, cmd, foot: foot(ctx) });
+  }
   if (isGroupCommand(cmd)) {
     if (await handleGroup({ ctx, chat, msg, cmd, args, isOwner, sender, groupMeta, idsOf, numOf, PREFIX, foot })) return;
   }
@@ -2797,7 +3267,7 @@ const parseSizeMB = s => {
 
 // box style used by the Shaggy commands: ❌ ERROR / NO RESULTS ...
 const formatMessage = (title, content, footer) =>
-  `╭━━━〔 *${String(title || '').replace(/\*/g, '').trim()}* 〕━━━╮\n\n${String(content || '').trim()}\n\n> ${footer || FOOTER_TEXT}`;
+  `╭━━━〔 *${String(title || '').replace(/\*/g, '').trim()}* 〕━━━╮\n\n${String(content || '').trim()}\n\n${FOOT_BAR}\n> ${footer || FOOTER_TEXT}`;
 
 // 📥 Server-side downloader with progress
 async function downloadToServer(url, dest, onProgress) {
@@ -3298,15 +3768,16 @@ async function cmdCineShaggy(ctx, chat, msg, args) {
 // ------------------------------------------------------------
 //  Socket lifecycle
 // ------------------------------------------------------------
-async function startBot(number, res = null, attempt = 0) {
+async function startBot(number, res = null, attempt = 0, opts = {}) {
   const dir = sessionDir(number);
   await fs.ensureDir(dir);
 
   const old = sessions.get(number);
+  stopScheduleRunner(old);
   if (old?.sock) { try { old.sock.ev.removeAllListeners(); old.sock.end?.(undefined); } catch { /* ignore */ } }
 
   const { state, saveCreds } = await useMultiFileAuthState(dir);
-  const wasRegistered = !!state.creds.registered;
+  const wasRegistered = !!state.creds.registered && !opts.welcome;
   const { version } = await fetchLatestBaileysVersion().catch(() => ({}));
 
   const ctx = {
@@ -3329,6 +3800,7 @@ async function startBot(number, res = null, attempt = 0) {
     getMessage: async k => ctx.msgs.get(`${k.remoteJid}:${k.id}`)?.msg?.message,
   });
   ctx.sock = sock;
+  hookRstc(sock);
 
   sock.ev.on('creds.update', async () => { await saveCreds(); scheduleBackup(number); });
 
@@ -3376,6 +3848,7 @@ async function startBot(number, res = null, attempt = 0) {
 
     if (connection === 'open') {
       ctx.open = true; ctx.attempt = 0;
+      startScheduleRunner(ctx);
       console.log(`✅ [${number}] connected`);
       backupSession(number);
       await sock.sendPresenceUpdate('unavailable').catch(() => {});   // stay invisible, last-seen untouched
@@ -3390,6 +3863,7 @@ async function startBot(number, res = null, attempt = 0) {
 
     if (connection === 'close') {
       ctx.open = false;
+      stopScheduleRunner(ctx);
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         console.log(`🚪 [${number}] logged out - session removed`);
@@ -3623,6 +4097,93 @@ router.get('/connected', (req, res) => {
   res.set('Cache-Control', 'no-store').json({ connected: !!sessions.get(n)?.open });
 });
 
+// ---------- 📱 QR pairing (alternative to the pairing code) ----------
+const qrSessions = new Map();           // id -> { id, dir, sock, qr, status, number, error, exp, done }
+const QR_TTL = 3 * 60 * 1000;
+const qrHits = new Map();
+async function dropQr(entry, keepDir = false) {
+  qrSessions.delete(entry.id);
+  try { entry.sock?.ev?.removeAllListeners(); entry.sock?.end?.(undefined); } catch { /* ignore */ }
+  if (!keepDir) await fs.remove(entry.dir).catch(() => {});
+}
+async function bootQr(entry) {
+  const { state, saveCreds } = await useMultiFileAuthState(entry.dir);
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({}));
+  const QR = (await import('qrcode')).default;
+  const sock = makeWASocket({
+    auth: state, ...(version ? { version } : {}), logger, printQRInTerminal: false,
+    browser: Browsers.macOS('Safari'), markOnlineOnConnect: false, syncFullHistory: false,
+  });
+  entry.sock = sock;
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('connection.update', async u => {
+    if (entry.done || entry.sock !== sock) return;
+    if (u.qr) {
+      try { entry.qr = await QR.toDataURL(u.qr, { margin: 1, width: 360 }); entry.status = 'waiting'; } catch { /* ignore */ }
+    }
+    if (u.connection === 'open') {
+      entry.done = true;
+      try {
+        const number = numOf(sock.user.id);
+        await saveCreds();
+        if (sessions.get(number)?.open) { entry.status = 'error'; entry.error = 'This number is already connected to the bot.'; return void dropQr(entry); }
+        entry.status = 'linking';
+        try { sock.ev.removeAllListeners(); sock.end?.(undefined); } catch { /* ignore */ }
+        await sleep(700);
+        await fs.remove(sessionDir(number)).catch(() => {});
+        await fs.move(entry.dir, sessionDir(number), { overwrite: true });
+        await startBot(number, null, 0, { welcome: true });
+        entry.number = number; entry.status = 'connected';
+        setTimeout(() => qrSessions.delete(entry.id), 60000).unref();
+      } catch (e) {
+        console.error('qr link failed:', e?.message);
+        entry.status = 'error'; entry.error = 'Linking failed. Please try again.';
+        dropQr(entry);
+      }
+    }
+    if (u.connection === 'close') {
+      const code = u.lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut || Date.now() > entry.exp) { entry.status = 'error'; entry.error = 'QR expired. Start again.'; return void dropQr(entry); }
+      if (code === DisconnectReason.restartRequired) { entry.qr = ''; entry.status = 'linking'; }
+      setTimeout(() => { if (!entry.done && qrSessions.has(entry.id)) bootQr(entry).catch(e => console.error('qr reboot:', e?.message)); }, code === DisconnectReason.restartRequired ? 300 : 1500);
+    }
+  });
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const e of [...qrSessions.values()]) if (e.exp < now && !e.done) { e.status = 'error'; e.error = 'QR expired. Start again.'; dropQr(e); }
+  for (const [k, v] of qrHits) if (!v.some(x => now - x < 10 * 60 * 1000)) qrHits.delete(k);
+}, 20000).unref();
+
+router.get('/qr/start', async (req, res) => {
+  const now = Date.now();
+  const arr = (qrHits.get(req.ip) || []).filter(x => now - x < 10 * 60 * 1000);
+  if (arr.length >= 10) return res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+  if (qrSessions.size >= 8) return res.status(503).json({ error: 'Server is busy. Try again in a minute.' });
+  arr.push(now); qrHits.set(req.ip, arr);
+  const id = crypto.randomBytes(9).toString('hex');
+  const entry = { id, dir: path.join(SESS_DIR, `qr_${id}`), sock: null, qr: '', status: 'starting', number: '', error: '', exp: now + QR_TTL, done: false };
+  qrSessions.set(id, entry);
+  try { await fs.ensureDir(entry.dir); await bootQr(entry); res.json({ id }); }
+  catch (e) {
+    console.error('qr start:', e?.message);
+    await dropQr(entry);
+    res.status(500).json({ error: /qrcode/i.test(e?.message || '') ? 'QR module missing on the server (npm install qrcode).' : 'Could not start QR pairing. Try again.' });
+  }
+});
+router.get('/qr/poll', (req, res) => {
+  const e = qrSessions.get(String(req.query.id || ''));
+  if (!e) return res.status(404).set('Cache-Control', 'no-store').json({ status: 'error', error: 'QR session ended. Start again.' });
+  res.set('Cache-Control', 'no-store').json({ status: e.status, qr: e.status === 'waiting' ? e.qr : '', number: e.number, error: e.error, left: Math.max(0, Math.round((e.exp - Date.now()) / 1000)) });
+});
+router.get('/qr/cancel', (req, res) => {
+  const e = qrSessions.get(String(req.query.id || ''));
+  if (e && !e.done) dropQr(e);
+  res.json({ ok: true });
+});
+
+export const pairedCount = () => sessions.size;
+export { getMetrics };
 export { botCount };
 export default router;
 
