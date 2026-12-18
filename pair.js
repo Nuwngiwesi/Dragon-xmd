@@ -8,6 +8,7 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import axios from 'axios';
 import { t as L, normLang, LANGS, DEFAULT_LANG } from './lang.js';
@@ -20,6 +21,7 @@ import { createAi, mountAiRoutes, memoryKey } from './ai.js';
 import { initRstc, hookRstc, handleRstc, RSTC_COMMANDS } from './rstc.js';
 import { handleSaudio } from './saudio.js';
 import { initMetrics, bumpMsg, bumpCmd, getMetrics } from './metrics.js';
+import { createMongoAuth } from './mongoAuth.js';
 
 dotenv.config();
 
@@ -30,10 +32,10 @@ const SHAGGY_API_KEY = 'shaggy_f35a93b9d87b4ce79e8c061a2e8805c7';
 const SUPUN_API_KEY = 'supun_0344078cb9bed2555be2c5b6786d67d2';
 
 // ------------------------------------------------------------
-//  Baileys bindings: @dnuzi/baileys first, @hiroosy/baileys-lite as fallback
+//  Baileys bindings: supunfernando-vip-baileys first, then @dnuzi/baileys, @hiroosy/baileys-lite as fallbacks
 // ------------------------------------------------------------
 let BaileysNS = null, BAILEYS_PKG = '';
-for (const name of ['@dnuzi/baileys', '@hiroosy/baileys-lite']) {
+for (const name of ['supunfernando-vip-baileys', '@dnuzi/baileys', '@hiroosy/baileys-lite']) {
   try { BaileysNS = await import(name); BAILEYS_PKG = name; break; }
   catch (e) { console.error(`⚠️ could not load ${name}: ${e?.message}`); }
 }
@@ -393,6 +395,7 @@ const SETTING_DEFS = [
   { key: 'AUTO_VV', cmd: 'autovv', group: 'Protection', label: 'Auto View-Once (vv)', desc: 'Every view-once photo / video / voice is sent to your own number automatically', def: true },
   { key: 'STATUS_VIEW', cmd: 'autoview', group: 'Status', label: 'Auto Status View', desc: 'Automatically view contacts\' statuses', def: true },
   { key: 'STATUS_LIKE', cmd: 'autolike', group: 'Status', label: 'Auto Status Like', desc: 'React to statuses with a random emoji', def: true },
+  { key: 'STATUS_REPLY', cmd: 'autostatusreply', group: 'Status', label: 'Auto Status Reply', desc: 'Send a reply message to contacts\' fresh statuses', def: false, warn: 'Replying to every status can look like spam' },
   { key: 'WELCOME', cmd: 'welcome', group: 'Groups', label: 'Welcome / Goodbye', desc: 'Greet members who join or leave a group', def: false },
   { key: 'AUTO_READ', cmd: 'autoread', group: 'Chat', label: 'Auto Read', desc: 'Mark incoming messages as read (blue ticks)', def: false },
   { key: 'AUTO_REPLY', cmd: 'autoreply', group: 'Chat', label: 'Keyword auto replies', desc: 'Answer saved keywords (.adauto)', def: true },
@@ -426,6 +429,7 @@ const TEXT_DEFS = [
   { key: 'MOVIE_FOOTER', label: 'Movie footer', def: '', hint: 'Movie file / post caption eke yata footer eka.' },
   { key: 'MOVIE_CAPTION', label: 'Movie caption', def: '', hint: 'Placeholders: {title} {year} {quality} {size} {source} {bot} {dev}' },
   { key: 'STATUS_EMOJIS', label: 'Status react emojis', def: '', hint: 'Emoji space walin wen karala denna. Eg: ❤️ 🔥 😍' },
+  { key: 'STATUS_REPLY_TEXT', label: 'Status reply text', def: '', hint: 'Status ekata yawana reply eka. Placeholders: {name} {bot}. Eg: Hi {name}, status eka lassanai 😍' },
 ];
 const DEFAULT_SETTINGS = {
   ...Object.fromEntries(SETTING_DEFS.map(d => [d.key, d.def])),
@@ -441,6 +445,12 @@ const statusEmojis = ctx => {
   const l = String(ctx?.settings?.STATUS_EMOJIS || '').split(/[\s,]+/).filter(Boolean);
   return l.length ? l : LIKE_EMOJIS;
 };
+const DEFAULT_STATUS_REPLY = 'Hi {name}, nice status! 🙂';
+function buildStatusReply(ctx, pushName) {
+  const tpl = String(ctx?.settings?.STATUS_REPLY_TEXT || '').trim() || DEFAULT_STATUS_REPLY;
+  const v = { name: pushName || 'there', bot: botName(ctx) };
+  return tpl.replace(/\{(\w+)\}/g, (m, k) => (k in v ? v[k] : m)).trim();
+}
 function movieCaption(ctx, meta, dl, size) {
   const v = {
     title: meta.title || 'Movie', year: meta.year ? `(${meta.year})` : '', quality: `${dl.tag || ''}${dl.quality || ''}`.trim(),
@@ -456,12 +466,22 @@ const LINK_RE = /(https?:\/\/|chat\.whatsapp\.com\/|www\.)\S+/i;
 const botCount = () => [...sessions.values()].filter(c => c.open).length;
 
 const sessionDir = n => path.join(SESS_DIR, `session_${n}`);
+// session storage helpers: MongoDB when available, local folder otherwise
+async function sessionRegistered(n) {
+  if (mongoAuth) return mongoAuth.isRegistered(n).catch(() => false);
+  try { return !!(await fs.readJson(path.join(sessionDir(n), 'creds.json'))).registered; } catch { return false; }
+}
+async function sessionRemove(n) {
+  if (mongoAuth) await mongoAuth.remove(n).catch(() => {});
+  await fs.remove(sessionDir(n)).catch(() => {});
+  await deleteSessionBackup(n);
+}
 
 // ---------- 🍃 MongoDB (optional): settings survive Heroku / Render restarts ----------
 const MONGO_URI = process.env.MONGO_URI || '';
-let mongoCol = null, authCol = null, mongoDb = null;
+let mongoCol = null, authCol = null, mongoDb = null, mongoAuth = null;
 async function initMongo() {
-  if (!MONGO_URI) { console.log('ℹ️ MONGO_URI not set - settings are saved in local files only'); return; }
+  if (!MONGO_URI) { console.log('⚠️ MONGO_URI not set - settings AND sessions are saved in local files only (they are lost on redeploy)'); return; }
   try {
     const { MongoClient } = await import('mongodb');
     const client = new MongoClient(MONGO_URI, { serverSelectionTimeoutMS: 8000 });
@@ -471,6 +491,10 @@ async function initMongo() {
     mongoCol = db.collection('settings');
     authCol = db.collection('auth');
     console.log('🍃 MongoDB connected - settings are saved in the database');
+    if (process.env.SESSION_STORE !== 'file') {
+      try { mongoAuth = createMongoAuth(authCol, B); console.log('🔐 WhatsApp sessions are stored ONLY in MongoDB (no session files on disk)'); }
+      catch (e) { console.error('⚠️ MongoDB session store unavailable, using session files:', e?.message); }
+    }
   } catch (e) { console.error('⚠️ MongoDB connect failed, using local files:', e?.message); }
 }
 await initMongo();
@@ -480,7 +504,7 @@ const ai = createAi({ getDb: () => mongoDb, web, apiBase: SHAGGY_PROXY, apiKey: 
 // ---------- 🔐 WhatsApp login (session) backup in MongoDB ----------
 // Render / Heroku / Koyeb wipe the disk on every redeploy -> without this every paired number gets logged out.
 const authMtimes = new Map();      // "number/file" -> mtimeMs already uploaded
-async function backupSession(number) {
+async function uploadSessionDir(number) {            // disk -> MongoDB (used once to migrate old session folders)
   if (!authCol) return;
   try {
     const dir = sessionDir(number);
@@ -499,19 +523,21 @@ async function backupSession(number) {
     done.forEach(([k, m]) => authMtimes.set(k, m));
   } catch (e) { console.error(`[${number}] session backup failed:`, e?.message); }
 }
+const backupSession = n => (mongoAuth ? Promise.resolve() : uploadSessionDir(n));     // Mongo-only mode: nothing to back up, it is already in the database
 async function deleteSessionBackup(number) {
   clearTimeout(pendingSave.get(number)); pendingSave.delete(number);
   if (!authCol) return;
-  await authCol.deleteMany({ number }).catch(() => {});
+  if (mongoAuth) await mongoAuth.remove(number).catch(() => {});
+  else await authCol.deleteMany({ number }).catch(() => {});
   for (const k of [...authMtimes.keys()]) if (k.startsWith(`${number}/`)) authMtimes.delete(k);
 }
 const backupTimers = new Map();
 function scheduleBackup(number) {          // debounced: many key files change at once
-  if (!authCol || backupTimers.has(number)) return;
+  if (!authCol || mongoAuth || backupTimers.has(number)) return;
   backupTimers.set(number, setTimeout(() => { backupTimers.delete(number); backupSession(number); }, 5000));
 }
 async function restoreSessionsFromDb() {
-  if (!authCol) return;
+  if (!authCol || mongoAuth) return;
   try {
     for (const n of await authCol.distinct('number')) {
       const dir = path.join(SESS_DIR, `session_${n}`);
@@ -525,6 +551,7 @@ async function restoreSessionsFromDb() {
   } catch (e) { console.error('session restore failed:', e?.message); }
 }
 async function backupAllSessions() {
+  if (mongoAuth) return;
   await Promise.all([...sessions.values()].filter(c => c.open).map(c => backupSession(c.number)));
 }
 // deploy / restart: save the latest keys before the process dies
@@ -560,32 +587,63 @@ async function persistSettings(n, s) {
 // ------------------------------------------------------------
 //  Menu
 // ------------------------------------------------------------
+// ---------- 🔤 fancy letters for the menu ----------
+const mapChars = (s, up, lo, dg) => String(s).replace(/[A-Za-z0-9]/g, c => {
+  const k = c.charCodeAt(0);
+  if (k >= 65 && k <= 90) return String.fromCodePoint(up + k - 65);
+  if (k >= 97 && k <= 122) return String.fromCodePoint((lo ?? up) + k - 97);
+  if (dg && k >= 48 && k <= 57) return String.fromCodePoint(dg + k - 48);
+  return c;
+});
+const bold = s => mapChars(s, 0x1D400, 0x1D41A, 0x1D7CE);                 // 𝐌𝐈𝐍𝐔
+const sans = s => mapChars(String(s).toUpperCase(), 0x1D5A0);              // 𝖬𝖨𝖭𝖴
+const keycap = n => String(n).split('').map(d => `${d}\uFE0F\u20E3`).join('');
+const platformName = () => {
+  const e = process.env;
+  if (e.RAILWAY_ENVIRONMENT || e.RAILWAY_PROJECT_ID) return 'Railway';
+  if (e.DYNO) return 'Heroku';
+  if (e.RENDER) return 'Render';
+  if (e.KOYEB_APP_NAME) return 'Koyeb';
+  if (e.REPL_ID) return 'Replit';
+  if (e.TERMUX_VERSION || /com\.termux/.test(e.PREFIX || '')) return 'Termux';
+  return ({ linux: 'Linux', win32: 'Windows', darwin: 'macOS', android: 'Android' })[os.platform()] || os.platform();
+};
+const BOT_VERSION = 'V1.00';
+const menuFoot = ctx => `\n\n> ${ctx?.settings?.FOOTER || '©️ ᴅᴇᴠ ᴍɪɴᴜ x ᴛᴇᴀᴍ </>'}`;
+const menuTitle = ctx => bold(botName(ctx)).replace('𝐗𝐌𝐃', '𝐱𝐌𝐃');
+const countCmds = text => (String(text).match(/^┃ ❍ /gm) || []).length + (String(text).match(/on\/off_$/gm) || []).length;
+
+function menuInfo(ctx, ping = 'N/A') {
+  const totalCmds = MENU_CATS.slice(0, -1).reduce((n, c) => n + countCmds(c.build(ctx)), 0);
+  return `╭━〔 ${menuTitle(ctx)} 〕━➢
+┃❍ \`👑 Owner\` : ${ctx.number}
+┃❍ \`⚙️ Mode\` : ${ctx.settings.PRIVATE_MODE ? 'Private' : 'Public'}
+┃❍ \`🔣 Prefix\` : ${PREFIX}
+┃❍ \`📚 Commands\` : ${totalCmds}
+╰━━━━━━━━━━━━━━➢
+╭━〔 *${bold('SYSTEM STATS')}* 〕━➢
+┃❍ \`⏱ Uptime\` : ${fmtUptime(process.uptime())}
+┃❍ \`🚀 Ping\` : ${ping}
+┃❍ \`💻 Platform\` : ${platformName()}
+┃❍ \`🤖 Version\` : ${BOT_VERSION}
+╰━━━━━━━━━━━━━━➢`;
+}
 function menuText(ctx) {
   const body = MENU_CATS.slice(0, -1).map(c => c.build(ctx)).join('\n\n');
-  return `${menuHead(ctx)}\n\n${body}\n\n💗 _Movie ekak search karala, awashya number ekata reply karanna._${foot(ctx)}`;
-}
-function menuHead(ctx, name = '') {
-  const on = SETTING_DEFS.filter(d => ctx.settings[d.key]).length;
-  return `╭┈┈┈┈┈┈ ✿ ┈┈┈┈┈┈╮
-      🌸 *${botName(ctx)}* 🌸
-╰┈┈┈┈┈┈ ✿ ┈┈┈┈┈┈╯
-${name ? `🎀 ʜᴇʏ *${name}* 💗\n` : ''}ɪ'ᴍ *ᴍɪɴᴜ* — ʏᴏᴜʀ ᴄᴜᴛᴇ ᴡʜᴀᴛsᴀᴘᴘ ʙᴜᴅᴅʏ ♡
-
-╭─❀ ɪɴғᴏ ❀
-│ 💖 ᴅᴇᴠ ➜ ${DEV}
-│ ⏳ ᴜᴘᴛɪᴍᴇ ➜ ${fmtUptime(process.uptime())}
-│ 🔰 ᴘʀᴇғɪx ➜ ${PREFIX}
-│ 🎛️ sᴡɪᴛᴄʜᴇs ➜ ${on}/${SETTING_DEFS.length}
-╰──────────────`;
+  return `${menuInfo(ctx)}\n\n${body}${menuFoot(ctx)}`;
 }
 
 
 // ------------------------------------------------------------
 //  Category menu  (.menu -> reply a number -> that category's page)
 // ------------------------------------------------------------
-const mBox = (title, lines) => `╭┈┈ ✿ ${title} ✿ ┈┈╮\n${lines.map(l => String(l)).join('\n')}\n╰┈┈┈┈┈┈ ♡ ┈┈┈┈┈┈╯`;
-const mCmd = (c, d) => `🌸 *${PREFIX}${c}*${d ? `\n   ╰ _${d}_` : ''}`;
-const mState = (ctx, groups) => SETTING_DEFS.filter(d => groups.includes(d.group)).map(d => `${ctx.settings[d.key] ? '💚' : '🤍'} *${d.label}*\n   ╰ _${PREFIX}${d.cmd} on/off_`);
+const mBox = (title, lines) => {
+  const head = String(title).replace(/\*([^*]+)\*/, (_, x) => `*${bold(x)}*`);
+  const body = lines.map(l => { l = String(l); return l === '' ? '┃' : l.startsWith('┃') ? l : l.split('\n').map(x => `┃ ${x}`).join('\n'); });
+  return `╭━━〔 ${head} 〕━➢\n${body.join('\n')}\n╰━━━━━━━━━━━━━━➢`;
+};
+const mCmd = (c, d) => `┃ ❍ \`${PREFIX}${c}\`${d ? `\n┃    ╰ _${d}_` : ''}`;
+const mState = (ctx, groups) => SETTING_DEFS.filter(d => groups.includes(d.group)).map(d => `┃ ${ctx.settings[d.key] ? '✅' : '❌'} *${d.label}*\n┃    ╰ _${PREFIX}${d.cmd} on/off_`);
 const MENU_CATS = [
   { icon: '🎥', name: 'Movies & TV', sub: 'search · send · movie group', build: ctx => mBox('🎥 *MOVIES & TV*', [
     mCmd('movie <name>', 'Search every source at once'), mCmd('cine <name>', 'CineSubz: movies + TV, season / episode / quality'), mCmd('m <name>', 'Short for .movie'), '',
@@ -605,7 +663,7 @@ const MENU_CATS = [
     `${ctx.settings.AI_SONG !== false ? '💚' : '🤍'} *Minu sends songs*\n   ╰ _${PREFIX}aisong on/off_`,
     `🧠 *AI manager:* ${PUBLIC_URL ? `${PUBLIC_URL}/ai` : '/ai'}`,
   ]) },
-  { icon: '👥', name: 'Group tools', sub: 'kick · add · promote · tagall', build: ctx => mBox('👥 *GROUP TOOLS*', L(ctx, 'g_menu', { p: PREFIX }).split('\n').slice(2)) },
+  { icon: '👥', name: 'Group tools', sub: 'kick · add · promote · tagall', build: ctx => mBox('👥 *GROUP TOOLS*', L(ctx, 'g_menu', { p: PREFIX }).split('\n').slice(2).filter(Boolean).map(l => (l.startsWith(PREFIX) ? mCmd(l.slice(PREFIX.length)) : l))) },
   { icon: '🎭', name: 'Stickers & Reactions', sub: 'sound sticker · sticker react', build: ctx => mBox('🎭 *STICKERS & REACTIONS*', [
     mCmd('saudio', 'Video → sticker that plays sound (send / reply to a video)'), mCmd('sticker  /  toimg', 'Image ⇄ sticker'), '',
     '*Sticker reactions (owner)*', mCmd('rstc add', 'Reply to a sticker: add it to the list (max 20)'), mCmd('rstc <count>', 'Reply to a message: react with stickers'),
@@ -633,15 +691,18 @@ const MENU_CATS = [
   ]) },
   { icon: '📜', name: 'Full command list', sub: 'everything in one message', build: ctx => menuText(ctx) },
 ];
-function menuMain(ctx, name = '') {
-  let t = `${menuHead(ctx, name)}\n\n╭─❀ ᴍᴇɴᴜ ❀\n`;
-  MENU_CATS.forEach((c, i) => { t += `│ *${pad(i + 1)}* ➜ ${c.icon} *${c.name}*\n│      ╰ _${c.sub}_\n`; });
-  t += `╰──────────────\n\n🔢 *Reply with a number* to open a category\n💡 _Movie ekak: ${PREFIX}movie <name>_${foot(ctx)}`;
+function menuMain(ctx, ping = 'N/A') {
+  let t = `${menuInfo(ctx, ping)}\n\n╭━━〔 *${bold('MENU LIST')}* 〕━➢\n`;
+  const counts = MENU_CATS.slice(0, -1).map(c => countCmds(c.build(ctx))), total = counts.reduce((a, b) => a + b, 0);
+  MENU_CATS.forEach((c, i) => { t += `┃ *${keycap(i + 1)}* *➠* *${sans(c.name)} (${i === MENU_CATS.length - 1 ? total : counts[i]})*\n`; });
+  t += `╰━━━━━━━━━━━━━━➢\n\n_🔢  Reply with the number to select the category._${menuFoot(ctx)}`;
   return t;
 }
 async function sendMenuMain(ctx, chat, quoted) {
   const { sock } = ctx;
-  const text = menuMain(ctx, String(quoted?.pushName || '').slice(0, 24));
+  const ts = Number(quoted?.messageTimestamp?.low ?? quoted?.messageTimestamp ?? 0);
+  const lat = ts ? Date.now() - ts * 1000 : 0;
+  const text = menuMain(ctx, lat > 0 && lat < 60000 ? `${lat} ms` : 'N/A');
   const sent = await sock.sendMessage(chat, { image: logoContent(), caption: text }, { quoted }).catch(() => sock.sendMessage(chat, { text }, { quoted }));
   if (sent?.key?.id) addWait(ctx, chat, sent.key.id, 'menu', {});
   return sent;
@@ -653,7 +714,7 @@ async function handleMenuPick(ctx, chat, msg, w, n) {
   const cat = MENU_CATS[n - 1];
   if (!cat) return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: MENU_CATS.length })}` }, { quoted: msg });
   await sock.sendMessage(chat, { react: { text: cat.icon, key: msg.key } }).catch(() => {});
-  const sent = await sock.sendMessage(chat, { text: `${cat.build(ctx)}\n\n↩️ *0* = main menu  •  *1-${MENU_CATS.length}* = wena category${n === MENU_CATS.length ? '' : foot(ctx)}` }, { quoted: msg });
+  const sent = await sock.sendMessage(chat, { text: `${cat.build(ctx)}\n\n_↩️  Reply *0* for the main menu, or *1-${MENU_CATS.length}* for another category._${menuFoot(ctx)}` }, { quoted: msg });
   if (sent?.key?.id) addWait(ctx, chat, sent.key.id, 'menu', {});
 }
 
@@ -1176,10 +1237,11 @@ ${newText}${foot(ctx)}`,
 // ------------------------------------------------------------
 const STATUS_VIEW_MAX_AGE = 24 * 3600;   // seconds
 const STATUS_LIKE_MAX_AGE = 2 * 3600;    // seconds
+const STATUS_REPLY_COOLDOWN = 12 * 3600 * 1000;   // ms - one auto reply per contact per 12h
 
 async function onStatus(ctx, msg) {
   if (msg.key.fromMe || !msg.message) return;
-  if (!ctx.settings.STATUS_VIEW && !ctx.settings.STATUS_LIKE) return;
+  if (!ctx.settings.STATUS_VIEW && !ctx.settings.STATUS_LIKE && !ctx.settings.STATUS_REPLY) return;
 
   // reactions / revokes / bare sender-key events are not new statuses
   const inner = unwrap(msg.message);
@@ -1204,10 +1266,10 @@ async function onStatus(ctx, msg) {
   const fresh = age <= STATUS_LIKE_MAX_AGE;
 
   // one status at a time per bot number
-  ctx.statusQ = (ctx.statusQ || Promise.resolve()).then(() => processStatus(ctx, { id, poster, posterAlt, fresh })).catch(e => console.error(`[${ctx.number}] status error:`, e?.message));
+  ctx.statusQ = (ctx.statusQ || Promise.resolve()).then(() => processStatus(ctx, { id, poster, posterAlt, fresh, msg })).catch(e => console.error(`[${ctx.number}] status error:`, e?.message));
 }
 
-async function processStatus(ctx, { id, poster, posterAlt, fresh }) {
+async function processStatus(ctx, { id, poster, posterAlt, fresh, msg }) {
   const { sock } = ctx;
   if (!sock || !ctx.open) return;
   const who = numOf(posterAlt || poster);
@@ -1250,6 +1312,25 @@ async function processStatus(ctx, { id, poster, posterAlt, fresh }) {
     }
     console.log(`[${ctx.number}] ${liked ? `${emoji} status liked` : '⚠️ status like FAILED'} (${who})${liked ? '' : ` - ${err}`}`);
   }
+
+  // 💬 REPLY (fresh statuses only, max one reply per contact per cooldown = no spam pattern)
+  if (ctx.settings.STATUS_REPLY && fresh && msg) {
+    const last = ctx.statusReplied.get(who) || 0;
+    if (Date.now() - last < STATUS_REPLY_COOLDOWN) return;
+    const text = buildStatusReply(ctx, msg.pushName);
+    if (!text) return;
+    await sleep(2000 + Math.random() * 4000);
+    let sent = false, err = '';
+    for (const chat of [...new Set([posterAlt, poster].filter(Boolean))]) {
+      try { await sock.sendMessage(chat, { text }, { quoted: msg }); sent = true; break; }
+      catch (e) { err = e?.message || String(e); }
+    }
+    if (sent) {
+      ctx.statusReplied.set(who, Date.now());
+      if (ctx.statusReplied.size > 1000) ctx.statusReplied.delete(ctx.statusReplied.keys().next().value);
+    }
+    console.log(`[${ctx.number}] ${sent ? '💬 status replied' : '⚠️ status reply FAILED'} (${who})${sent ? '' : ` - ${err}`}`);
+  }
 }
 
 // 👁️ every incoming view-once photo / video / voice note is copied to the bot's own number
@@ -1264,33 +1345,51 @@ function isViewOnce(message) {
   }
   return VV_KEYS.some(k => m[k]?.viewOnce);
 }
+const VV_MAX_MEDIA = 64 * 1024 * 1024;   // bytes - bigger view-once media is skipped (protects RAM)
+const lenOf = n => Number(n?.toNumber ? n.toNumber() : n) || 0;
 async function autoVV(ctx, msg) {
   const { sock } = ctx;
   const id = msg.key.id;
-  if (!id || ctx.vvSeen.has(id)) return;
+  const chat = msg.key.remoteJid;
+  if (!id || !chat || chat === 'status@broadcast' || chat.endsWith('@newsletter')) return;
+  if (ctx.vvSeen.has(id)) return;
   ctx.vvSeen.add(id);
   if (ctx.vvSeen.size > 500) ctx.vvSeen.delete(ctx.vvSeen.values().next().value);
 
-  const inner = unwrap(msg.message);
-  const mk = VV_KEYS.find(k => inner[k]);
-  if (!mk) return;
-  const chat = msg.key.remoteJid;
-  const own = jidNormalizedUser(sock.user.id);
-  const buf = await downloadMediaMessage({ key: msg.key, message: inner }, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-  if (!buf?.length) throw new Error('empty media');
+  try {
+    const inner = unwrap(msg.message);
+    const mk = VV_KEYS.find(k => inner[k]);
+    // view-once TEXT (wrapped text message, no media)
+    const textVV = mk ? '' : String(inner.conversation || inner.extendedTextMessage?.text || '');
+    if (!mk && !textVV) return;
 
-  let chatName = 'Private chat';
-  if (chat.endsWith('@g.us')) { try { chatName = (await groupMeta(ctx, chat)).subject; } catch { chatName = 'Group'; } }
-  const head = `╭━━〔 👁️ *VIEW ONCE SAVED* 〕━━╮
-┃ 👤 *From :* wa.me/${whoIs(msg.key, chat)}${msg.pushName ? ` (${msg.pushName})` : ''}
-┃ 💬 *Chat :* ${chatName}
-┃ 🕒 *Time :* ${colomboTime()}
-╰━━━━━━━━━━━━━━━━━╯`;
-  const cap = `${head}${inner[mk].caption ? `\n\n${inner[mk].caption}` : ''}${foot(ctx)}`;
-  if (mk === 'imageMessage') await sock.sendMessage(own, { image: buf, caption: cap });
-  else if (mk === 'videoMessage') await sock.sendMessage(own, { video: buf, caption: cap });
-  else { await sock.sendMessage(own, { audio: buf, mimetype: 'audio/mp4', ptt: !!inner.audioMessage.ptt }); await sock.sendMessage(own, { text: head + foot(ctx) }); }
-  console.log(`[${ctx.number}] 👁️ view-once saved (${whoIs(msg.key, chat)})`);
+    if (mk && lenOf(inner[mk].fileLength) > VV_MAX_MEDIA) {
+      console.log(`[${ctx.number}] 👁️ view-once skipped (too big: ${fmtBytes(lenOf(inner[mk].fileLength))})`);
+      return;
+    }
+    const own = jidNormalizedUser(sock.user.id);
+    let buf = null;
+    if (mk) {
+      buf = await downloadMediaMessage({ key: msg.key, message: inner }, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+      if (!buf?.length) throw new Error('empty media');
+    }
+
+    let chatName = 'Private chat';
+    if (chat.endsWith('@g.us')) { try { chatName = (await groupMeta(ctx, chat)).subject; } catch { chatName = 'Group'; } }
+    const head = `╭━━〔 👁️ *VIEW ONCE SAVED* 〕━━╮\n┃ 👤 *From :* wa.me/${whoIs(msg.key, chat)}${msg.pushName ? ` (${msg.pushName})` : ''}\n┃ 💬 *Chat :* ${chatName}\n┃ 🕒 *Time :* ${colomboTime()}\n╰━━━━━━━━━━━━━━━━━╯`;
+
+    if (!mk) { await sock.sendMessage(own, { text: `${textVV}\n\n${head}${foot(ctx)}` }); }
+    else {
+      const cap = `${head}${inner[mk].caption ? `\n\n${inner[mk].caption}` : ''}${foot(ctx)}`;
+      if (mk === 'imageMessage') await sock.sendMessage(own, { image: buf, caption: cap });
+      else if (mk === 'videoMessage') await sock.sendMessage(own, { video: buf, caption: cap });
+      else { await sock.sendMessage(own, { audio: buf, mimetype: 'audio/mp4', ptt: !!inner.audioMessage.ptt }); await sock.sendMessage(own, { text: head + foot(ctx) }); }
+    }
+    console.log(`[${ctx.number}] 👁️ view-once saved${mk ? '' : ' (text)'} (${whoIs(msg.key, chat)})`);
+  } catch (e) {
+    ctx.vvSeen.delete(id);   // failed -> allow a retry if WhatsApp delivers the message again
+    throw e;
+  }
 }
 
 async function cmdVV(ctx, chat, msg, p) {
@@ -2319,8 +2418,23 @@ function parseScheduleArgs(args) {
   if (words.length === 1) { const when0 = parseScheduleTime(words[0]); if (when0) return { when: when0, message: '' }; }   // media + time only
   return null;
 }
-async function loadSchedules(number) { try { return (await fs.readJson(SCHED_FILE(number))) || []; } catch { return []; } }
-async function saveSchedules(number, list) { await fs.ensureDir(path.dirname(SCHED_FILE(number))); await fs.writeJson(SCHED_FILE(number), list); }
+const schedCol = () => (mongoDb ? mongoDb.collection('schedules') : null);
+const schedMediaCol = () => (mongoDb ? mongoDb.collection('schedule_media') : null);
+const SCHED_MEDIA_MAX = 15 * 1024 * 1024;           // MongoDB documents are limited to 16 MB
+async function loadSchedules(number) {
+  const c = schedCol();
+  if (c) { try { return (await c.findOne({ _id: number }))?.list || []; } catch { return []; } }
+  try { return (await fs.readJson(SCHED_FILE(number))) || []; } catch { return []; }
+}
+async function saveSchedules(number, list) {
+  const c = schedCol();
+  if (c) return void (await c.updateOne({ _id: number }, { $set: { list, updated: new Date() } }, { upsert: true }));
+  await fs.ensureDir(path.dirname(SCHED_FILE(number))); await fs.writeJson(SCHED_FILE(number), list);
+}
+async function dropScheduleMedia(s) {
+  if (s.mediaKey) await schedMediaCol()?.deleteOne({ _id: s.mediaKey }).catch(() => {});
+  if (s.mediaPath) await fs.remove(s.mediaPath).catch(() => {});
+}
 
 async function cmdSchedule(ctx, chat, msg, args) {
   const { sock } = ctx;
@@ -2380,14 +2494,20 @@ ${P}unschedule <id> — cancel`);
 
   const id = 'S' + Date.now().toString().slice(-8);
   const schedules = await loadSchedules(ctx.number);
-  let mediaPath = null;
+  let mediaPath = null, mediaKey = null;
   if (mediaType && mediaBuf) {
-    const ext = mediaType === 'image' ? 'jpg' : mediaType === 'video' ? 'mp4' : 'mp3';
-    await fs.ensureDir(SCHED_MEDIA_DIR(ctx.number));
-    mediaPath = path.join(SCHED_MEDIA_DIR(ctx.number), `${id}.${ext}`);
-    await fs.writeFile(mediaPath, mediaBuf);
+    if (schedMediaCol()) {
+      if (mediaBuf.length > SCHED_MEDIA_MAX) return say('❌ *Media file eka loku wadi (max 15 MB).* Podi ekak reply karanna.');
+      mediaKey = `${ctx.number}:${id}`;
+      await schedMediaCol().updateOne({ _id: mediaKey }, { $set: { number: ctx.number, id, data: mediaBuf, created: new Date() } }, { upsert: true });
+    } else {
+      const ext = mediaType === 'image' ? 'jpg' : mediaType === 'video' ? 'mp4' : 'mp3';
+      await fs.ensureDir(SCHED_MEDIA_DIR(ctx.number));
+      mediaPath = path.join(SCHED_MEDIA_DIR(ctx.number), `${id}.${ext}`);
+      await fs.writeFile(mediaPath, mediaBuf);
+    }
   }
-  schedules.push({ id, when: when.toISOString(), chat, text: message || '', mediaType, mediaMime, mediaPath, created: new Date().toISOString(), status: 'pending' });
+  schedules.push({ id, when: when.toISOString(), chat, text: message || '', mediaType, mediaMime, mediaPath, mediaKey, created: new Date().toISOString(), status: 'pending' });
   await saveSchedules(ctx.number, schedules);
 
   const slTime = when.toLocaleString('en-GB', { timeZone: 'Asia/Colombo', hour12: false });
@@ -2428,7 +2548,7 @@ async function cmdUnschedule(ctx, chat, msg, args) {
   if (idx < 0) return sock.sendMessage(chat, { text: `❌ *Schedule \`${id}\` හමු නොවීය.*${foot(ctx)}` }, { quoted: msg });
   const removed = schedules.splice(idx, 1)[0];
   await saveSchedules(ctx.number, schedules);
-  if (removed.mediaPath) await fs.remove(removed.mediaPath).catch(() => {});
+  await dropScheduleMedia(removed);
   return sock.sendMessage(chat, { text: `✅ *\`${id}\` cancel කරලා.*${foot(ctx)}` }, { quoted: msg });
 }
 function stopScheduleRunner(ctx) { if (ctx?._schedTimer) { clearInterval(ctx._schedTimer); ctx._schedTimer = null; } }
@@ -2443,8 +2563,10 @@ function startScheduleRunner(ctx) {
       for (const s of due) {
         try {
           const chat = s.chat;
-          if (s.mediaType && s.mediaPath && await fs.pathExists(s.mediaPath)) {
-            const buf = await fs.readFile(s.mediaPath);
+          let buf = null;
+          if (s.mediaType && s.mediaKey) { const md = await schedMediaCol()?.findOne({ _id: s.mediaKey }); if (md?.data) buf = Buffer.from(md.data.buffer || md.data); }
+          else if (s.mediaType && s.mediaPath && await fs.pathExists(s.mediaPath)) buf = await fs.readFile(s.mediaPath);
+          if (buf) {
             if (s.mediaType === 'image') await ctx.sock.sendMessage(chat, { image: buf, caption: s.text || '', mimetype: s.mediaMime });
             else if (s.mediaType === 'video') await ctx.sock.sendMessage(chat, { video: buf, caption: s.text || '', mimetype: s.mediaMime });
             else if (s.mediaType === 'audio') {
@@ -2458,7 +2580,7 @@ function startScheduleRunner(ctx) {
           console.error(`[${ctx.number}] schedule ${s.id} failed:`, e?.message);
           s.status = 'failed'; s.error = e?.message;
         }
-        if (s.mediaPath) await fs.remove(s.mediaPath).catch(() => {});
+        await dropScheduleMedia(s);
       }
       if (due.length) {
         const kept = schedules.filter(s => s.status === 'pending' || Date.now() - new Date(s.sentAt || s.when).getTime() < 24 * 3600 * 1000);
@@ -2619,10 +2741,8 @@ async function requestPairCode(number) {
   const cur = sessions.get(number);
   if (cur?.open) throw new Error('This number is already connected to the bot.');
   if (cur) { try { cur.sock.ev.removeAllListeners(); cur.sock.end?.(undefined); } catch { /* ignore */ } sessions.delete(number); }
-  let registered = false;
-  try { registered = !!(await fs.readJson(path.join(sessionDir(number), 'creds.json'))).registered; } catch { /* no session yet */ }
-  if (registered) throw new Error('This number is already paired - the bot is reconnecting. Wait a minute.');
-  await fs.remove(sessionDir(number)).catch(() => {});             // stale never-registered session -> start clean
+  if (await sessionRegistered(number)) throw new Error('This number is already paired - the bot is reconnecting. Wait a minute.');
+  await sessionRemove(number);                                      // stale never-registered session -> start clean
   return new Promise((resolve, reject) => {
     const fake = {                                                    // startBot() answers through an express-like res
       headersSent: false,
@@ -3777,13 +3897,13 @@ async function cmdCineShaggy(ctx, chat, msg, args) {
 // ------------------------------------------------------------
 async function startBot(number, res = null, attempt = 0, opts = {}) {
   const dir = sessionDir(number);
-  await fs.ensureDir(dir);
+  if (!mongoAuth) await fs.ensureDir(dir);
 
   const old = sessions.get(number);
   stopScheduleRunner(old);
   if (old?.sock) { try { old.sock.ev.removeAllListeners(); old.sock.end?.(undefined); } catch { /* ignore */ } }
 
-  const { state, saveCreds } = await useMultiFileAuthState(dir);
+  const { state, saveCreds } = mongoAuth ? await mongoAuth.useAuthState(number) : await useMultiFileAuthState(dir);
   const wasRegistered = !!state.creds.registered && !opts.welcome;
   const { version } = await fetchLatestBaileysVersion().catch(() => ({}));
 
@@ -3791,7 +3911,7 @@ async function startBot(number, res = null, attempt = 0, opts = {}) {
     number, sock: null, open: false, attempt,
     settings: old?.settings || await loadSettings(number),
     owners: new Set([number, ...OWNER_ENV]),
-    msgs: new Map(), editSeen: new Map(), statusSeen: new Set(), waiting: new Map(), lastWait: new Map(), cd: new Map(), gm: new Map(), lastReact: new Map(), vvSeen: new Set(),
+    msgs: new Map(), editSeen: new Map(), statusSeen: new Set(), statusReplied: new Map(), waiting: new Map(), lastWait: new Map(), cd: new Map(), gm: new Map(), lastReact: new Map(), vvSeen: new Set(),
   };
   sessions.set(number, ctx);
 
@@ -3877,8 +3997,7 @@ async function startBot(number, res = null, attempt = 0, opts = {}) {
       if (code === DisconnectReason.loggedOut) {
         console.log(`🚪 [${number}] logged out - session removed`);
         sessions.delete(number);
-        await fs.remove(dir).catch(() => {});
-        await deleteSessionBackup(number);
+        await sessionRemove(number);
         return;
       }
       const wait = code === DisconnectReason.restartRequired ? 500 : Math.min(30000, 2000 * (ctx.attempt + 1));
@@ -3897,31 +4016,48 @@ async function startBot(number, res = null, attempt = 0, opts = {}) {
       console.error(`[${number}] pairing code error:`, e?.message);
       sessions.delete(number);
       try { sock.ev.removeAllListeners(); sock.end?.(undefined); } catch { /* ignore */ }
-      await fs.remove(dir).catch(() => {});
-      await deleteSessionBackup(number);
+      await sessionRemove(number);
       if (!res.headersSent) res.status(500).json({ error: 'Could not create a pairing code. Check the number (with country code) and try again.' });
     }
   }
   return ctx;
 }
 
-export async function autoReconnect() {
-  await fs.ensureDir(SESS_DIR);
-  await restoreSessionsFromDb();                       // 🔐 redeploy wiped the disk? bring the logins back from MongoDB
-  await fs.ensureDir(TMP_DIR);
-  cleanTemp(0);
+// old session folders (earlier versions) -> upload to MongoDB once, then delete the local copy
+async function migrateDiskSessions() {
+  if (!mongoAuth || !(await fs.pathExists(SESS_DIR))) return;
   const dirs = (await fs.readdir(SESS_DIR)).filter(d => d.startsWith('session_'));
   for (const d of dirs) {
     const number = d.replace('session_', '');
     try {
-      const creds = await fs.readJson(path.join(SESS_DIR, d, 'creds.json'));
-      if (!creds.registered) { await fs.remove(path.join(SESS_DIR, d)); continue; }
-      await startBot(number);
-      await sleep(1500);
-    } catch (e) { console.error(`restore ${number} failed:`, e?.message); }
+      if (!(await fs.pathExists(path.join(SESS_DIR, d, 'creds.json')))) { await fs.remove(path.join(SESS_DIR, d)); continue; }
+      await uploadSessionDir(number);
+      if (await mongoAuth.isRegistered(number)) { await fs.remove(path.join(SESS_DIR, d)); console.log(`📦 session ${number} moved to MongoDB`); }
+    } catch (e) { console.error(`session migrate ${number} failed:`, e?.message); }
   }
-  console.log(`🔁 restored ${dirs.length} session(s)`);
-  if (authCol) setInterval(backupAllSessions, 60 * 1000).unref();   // keep the backup fresh
+}
+
+export async function autoReconnect() {
+  await fs.ensureDir(SESS_DIR);
+  await migrateDiskSessions();
+  await restoreSessionsFromDb();                       // (file mode) redeploy wiped the disk? bring the logins back from MongoDB
+  await fs.ensureDir(TMP_DIR);
+  cleanTemp(0);
+  let numbers = [];
+  if (mongoAuth) {
+    numbers = await mongoAuth.numbers().catch(e => { console.error('session list failed:', e?.message); return []; });
+  } else {
+    for (const d of (await fs.readdir(SESS_DIR)).filter(x => x.startsWith('session_'))) {
+      const number = d.replace('session_', '');
+      if (await sessionRegistered(number)) numbers.push(number); else await fs.remove(path.join(SESS_DIR, d)).catch(() => {});
+    }
+  }
+  for (const number of numbers) {
+    try { await startBot(number); await sleep(1500); }
+    catch (e) { console.error(`restore ${number} failed:`, e?.message); }
+  }
+  console.log(`🔁 restored ${numbers.length} session(s) from ${mongoAuth ? 'MongoDB' : 'local files'}`);
+  if (authCol && !mongoAuth) setInterval(backupAllSessions, 60 * 1000).unref();   // keep the backup fresh (file mode only)
 }
 
 async function cleanTemp(maxAge) {
@@ -3969,10 +4105,7 @@ router.get('/', async (req, res) => {
   if (cur) { try { cur.sock.ev.removeAllListeners(); cur.sock.end?.(undefined); } catch { /* ignore */ } sessions.delete(number); }
 
   // stale, never-registered session -> start clean
-  try {
-    const creds = await fs.readJson(path.join(sessionDir(number), 'creds.json'));
-    if (!creds.registered) await fs.remove(sessionDir(number));
-  } catch { /* no session yet */ }
+  if (!(await sessionRegistered(number))) await sessionRemove(number);
 
   try { await startBot(number, res); }
   catch (e) {
@@ -4147,12 +4280,13 @@ const qrSessions = new Map();           // id -> { id, dir, sock, qr, status, nu
 const QR_TTL = 3 * 60 * 1000;
 const qrHits = new Map();
 async function dropQr(entry, keepDir = false) {
+  if (mongoAuth && !keepDir) await mongoAuth.remove(entry.key).catch(() => {});
   qrSessions.delete(entry.id);
   try { entry.sock?.ev?.removeAllListeners(); entry.sock?.end?.(undefined); } catch { /* ignore */ }
   if (!keepDir) await fs.remove(entry.dir).catch(() => {});
 }
 async function bootQr(entry) {
-  const { state, saveCreds } = await useMultiFileAuthState(entry.dir);
+  const { state, saveCreds } = mongoAuth ? await mongoAuth.useAuthState(entry.key) : await useMultiFileAuthState(entry.dir);
   const { version } = await fetchLatestBaileysVersion().catch(() => ({}));
   const QR = (await import('qrcode')).default;
   const sock = makeWASocket({
@@ -4175,8 +4309,11 @@ async function bootQr(entry) {
         entry.status = 'linking';
         try { sock.ev.removeAllListeners(); sock.end?.(undefined); } catch { /* ignore */ }
         await sleep(700);
-        await fs.remove(sessionDir(number)).catch(() => {});
-        await fs.move(entry.dir, sessionDir(number), { overwrite: true });
+        if (mongoAuth) await mongoAuth.rename(entry.key, number);
+        else {
+          await fs.remove(sessionDir(number)).catch(() => {});
+          await fs.move(entry.dir, sessionDir(number), { overwrite: true });
+        }
         await startBot(number, null, 0, { welcome: true });
         entry.number = number; entry.status = 'connected';
         setTimeout(() => qrSessions.delete(entry.id), 60000).unref();
@@ -4207,9 +4344,9 @@ router.get('/qr/start', async (req, res) => {
   if (qrSessions.size >= 8) return res.status(503).json({ error: 'Server is busy. Try again in a minute.' });
   arr.push(now); qrHits.set(req.ip, arr);
   const id = crypto.randomBytes(9).toString('hex');
-  const entry = { id, dir: path.join(SESS_DIR, `qr_${id}`), sock: null, qr: '', status: 'starting', number: '', error: '', exp: now + QR_TTL, done: false };
+  const entry = { id, key: `qr_${id}`, dir: path.join(SESS_DIR, `qr_${id}`), sock: null, qr: '', status: 'starting', number: '', error: '', exp: now + QR_TTL, done: false };
   qrSessions.set(id, entry);
-  try { await fs.ensureDir(entry.dir); await bootQr(entry); res.json({ id }); }
+  try { if (!mongoAuth) await fs.ensureDir(entry.dir); await bootQr(entry); res.json({ id }); }
   catch (e) {
     console.error('qr start:', e?.message);
     await dropQr(entry);
