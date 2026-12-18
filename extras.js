@@ -11,7 +11,7 @@ const COMMANDS = new Set([
   'alive', 'ping', 'system', 'bots', 'sessions', 'jid', 'owner', 'groupinfo', 'ginfo', 'tagall', 'everyone',
   'sticker', 's', 'toimg', 'toimage', 'calc', 'calculate', 'weather', 'qr', 'qrcode', 'short', 'shorten', 'tinyurl',
   'set', 'adauto', 'addauto', 'delauto', 'autorep', 'autoreplies', 'reset', 'resetsession', 'restart', 'reboot', 'stop', 'shutdown',
-  'ai', 'chat', 'gpt', 'minu', 'dragon', 'shaggy', 'gdl', 'gdrive', 'gd', 'ytmp3', 'mp3', 'ytmp4', 'mp4', 'ytv', 'yts', 'ytsearch', 'tt2', 'tiktokdl', 'ttsearch',
+  'ai', 'chat', 'gpt', 'minu', 'dragon', 'shaggy', 'gdl', 'gdrive', 'gd', 'ytmp3', 'mp3', 'ytmp4', 'mp4', 'ytv', 'tt2', 'tiktokdl', 'ttsearch',
 ]);
 export const isExtraCommand = cmd => COMMANDS.has(cmd);
 
@@ -372,68 +372,6 @@ export async function handleExtras(D) {
       return true;
     }
 
-    // ═════════════ 🔍 YOUTUBE SEARCH (reply a number -> audio / video) ═════════════
-    case 'yts': case 'ytsearch': {
-      if (!args.length) { await reply('❌ *සෙවිය යුතු වචනය ලබා දෙන්න!*\n\n*උදා:* `.yts sinhala song`'); return true; }
-      const q = args.join(' ');
-      let h1 = null, h2 = null, tm = null;
-      const clearAll = () => {
-        if (h1) { sock.ev.off('messages.upsert', h1); h1 = null; }
-        if (h2) { sock.ev.off('messages.upsert', h2); h2 = null; }
-        if (tm) { clearTimeout(tm); tm = null; }
-      };
-      const textOf = m => (m.message?.conversation || m.message?.extendedTextMessage?.text || '').trim();
-      try {
-        await react('🔍');
-        await reply('🔍 *සොයමින්...*');
-        const res = await web.get(`${BASE}/v1/yt/search`, { params: { q, api_key: KEY }, timeout: 30000 });
-        const videos = (res.data?.results || res.data?.data?.videos || []).slice(0, 15);
-        if (!videos.length) { await reply('❌ *ප්‍රතිඵල නොමැත!*'); return true; }
-        let list = `🔍 *YouTube Search:* _${q}_\n╭──────●➤\n`;
-        videos.forEach((v, i) => { list += `\n*${i + 1}.* ${String(v.title).substring(0, 65)}\n   ⏱️ ${v.duration} • 👤 ${v.author || 'N/A'}\n`; });
-        list += `\n╰──────────●➤\n👉 *Reply 1-${videos.length}* තෝරන්න\n> ${FT}`;
-        const sent = await sock.sendMessage(chat, v0(videos[0], list), { quoted: msg });
-        tm = setTimeout(clearAll, 180000);
-        h1 = async ({ messages }) => {
-          const m = messages?.[0];
-          if (!m?.message || m.key.remoteJid !== chat) return;
-          if (m.message.extendedTextMessage?.contextInfo?.stanzaId !== sent.key.id) return;
-          const idx = parseInt(textOf(m)) - 1;
-          if (isNaN(idx) || idx < 0 || idx >= videos.length) { await sock.sendMessage(chat, { text: `❌ 1-${videos.length} අතර අංකයක් දෙන්න!` }, { quoted: m }); return; }
-          sock.ev.off('messages.upsert', h1); h1 = null;
-          const v = videos[idx];
-          const ask = await sock.sendMessage(chat, v0(v, `🎯 *${String(v.title).substring(0, 60)}*\n\n⏱️ ${v.duration}\n\n*👇 Reply Number:*\n*1.* 🎵 Audio (MP3)\n*2.* 🎬 Video (MP4)`), { quoted: m });
-          h2 = async ({ messages: ms2 }) => {
-            const m2 = ms2?.[0];
-            if (!m2?.message || m2.key.remoteJid !== chat) return;
-            if (m2.message.extendedTextMessage?.contextInfo?.stanzaId !== ask.key.id) return;
-            const t2 = textOf(m2);
-            if (!['1', '2'].includes(t2)) return;
-            clearAll();
-            await react('⏳', m2.key);
-            await sock.sendMessage(chat, { text: '⏳ *Download වෙමින්...*' }, { quoted: m2 });
-            try {
-              if (t2 === '1') {
-                const r = await web.get(`${BASE}/v1/yt/mp3`, { params: { url: v.url, api_key: KEY }, timeout: 60000 });
-                const d = r.data?.data;
-                if (!d?.download_url) throw new Error('MP3 නෑ');
-                await sock.sendMessage(chat, { audio: { url: d.download_url }, mimetype: 'audio/mpeg', fileName: `${safeFile(v.title || 'audio')}.mp3` }, { quoted: m2 });
-              } else {
-                const r = await web.get(`${BASE}/v1/yt/mp4`, { params: { url: v.url, api_key: KEY }, timeout: 60000 });
-                const d = r.data?.result, info = r.data?.info;
-                if (!d?.downloadUrl) throw new Error('Video නෑ');
-                await sock.sendMessage(chat, { video: { url: d.downloadUrl }, mimetype: 'video/mp4', fileName: `${safeFile(v.title || 'video').slice(0, 50)}.mp4`, caption: `✅ *${info?.title || v.title}*\n📊 ${d.quality || 'N/A'}\n> ${FT}` }, { quoted: m2 });
-              }
-              await react('✅', m2.key);
-            } catch (e) { await sock.sendMessage(chat, { text: `❌ ${e.message}` }, { quoted: m2 }); }
-          };
-          sock.ev.on('messages.upsert', h2);
-        };
-        sock.ev.on('messages.upsert', h1);
-      } catch (e) { clearAll(); await reply(`❌ දෝෂයක්: ${e.message}`); }
-      return true;
-    }
-
     // ═════════════ 🎵 TIKTOK v2 (pick: no watermark / watermark / audio) ═════════════
     case 'tt2': case 'tiktokdl': {
       if (!args.length || !/^https?:\/\//i.test(args[0])) {
@@ -448,23 +386,7 @@ export async function handleExtras(D) {
         if (!res.data?.status || !r) throw new Error('Failed');
         const cap = `🎵 *TIKTOK*\n\n📝 *Title:* ${r.title}\n👤 *Author:* ${r.author?.nickname || 'N/A'}\n👀 *Views:* ${r.stats?.views?.toLocaleString() || 'N/A'}\n❤️ *Likes:* ${r.stats?.likes?.toLocaleString() || 'N/A'}\n⏱ *Duration:* ${r.duration}s\n\n*📥 Reply:*\n1️⃣ No Watermark\n2️⃣ With Watermark\n3️⃣ Audio Only`;
         const sent = await sock.sendMessage(chat, r.cover ? { image: { url: r.cover }, caption: cap } : { text: cap }, { quoted: msg });
-        const handler = async ({ messages }) => {
-          const m = messages?.[0];
-          if (!m?.message || m.key.remoteJid !== chat) return;
-          if (m.message.extendedTextMessage?.contextInfo?.stanzaId !== sent.key.id) return;
-          const t = (m.message.conversation || m.message.extendedTextMessage?.text || '').trim();
-          if (!['1', '2', '3'].includes(t)) return;
-          sock.ev.off('messages.upsert', handler);
-          await react('⬇️', m.key);
-          try {
-            if (t === '1') await sock.sendMessage(chat, { video: { url: r.downloads.no_watermark }, mimetype: 'video/mp4', caption: `✅ *No Watermark*\n\n${r.title}` }, { quoted: m });
-            else if (t === '2') await sock.sendMessage(chat, { video: { url: r.downloads.watermark || r.downloads.hd }, mimetype: 'video/mp4', caption: `✅ *With Watermark*\n\n${r.title}` }, { quoted: m });
-            else await sock.sendMessage(chat, { audio: { url: r.downloads.audio }, mimetype: 'audio/mpeg', fileName: `tiktok_${r.id}.mp3` }, { quoted: m });
-            await react('✅', m.key);
-          } catch (e) { await sock.sendMessage(chat, { text: `❌ Send fail: ${e.message}` }, { quoted: m }); }
-        };
-        sock.ev.on('messages.upsert', handler);
-        setTimeout(() => sock.ev.off('messages.upsert', handler), 120000).unref?.();
+        D.addWait(ctx, chat, sent.key.id, 'tt_pick', { r });
       } catch (e) { await reply(`❌ ${e.message}`); }
       return true;
     }
@@ -479,16 +401,15 @@ export async function handleExtras(D) {
         const items = (data.result || data.results || data.data || data.videos || []).slice(0, 15);
         if (!items.length) { await reply(`❌ *No results for:* _${q}_\n> ${FT}`); return true; }
         let t = `🎵 *TIKTOK SEARCH: _${q}_*\n\n`;
-        items.forEach((it, i) => { t += `*${i + 1}.* ${(it.title || it.desc || it.description || it.aweme_desc || '').substring(0, 60)}\n`; });
-        await reply(`${t}\n👉 වීඩියෝ එකක් download කරන්න URL එක copy කරලා \`.tt2 <url>\` use කරන්න.\n> ${FT}`);
+        items.forEach((it, i) => { t += `*${String(i + 1).padStart(2, '0')}* ➜ ${(it.title || it.desc || it.description || it.aweme_desc || 'TikTok').substring(0, 60)}\n`; });
+        const sent = await sock.sendMessage(chat, { text: `${t}\n🔢 *Reply with a number* to get the video\n> ${FT}` }, { quoted: msg });
+        D.addWait(ctx, chat, sent.key.id, 'tt_search', { items });
       } catch (e) { await reply(`❌ ${e.message}`); }
       return true;
     }
   }
   return false;
 
-  // image + caption when a thumbnail exists, otherwise plain text
-  function v0(v, caption) { return v?.thumbnail ? { image: { url: v.thumbnail }, caption } : { text: caption }; }
 }
 
 // keyword auto replies  (.adauto hi | Hello)  -> text to send, or null
