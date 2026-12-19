@@ -3329,6 +3329,32 @@ function songRequest(text) {
   return q.length >= 2 ? q.slice(0, 80) : '';
 }
 
+// 🎬 "Minu, marco film eka denna"  ->  movie name ('' when it is not a movie request). Needs a movie word AND an "give me" word,
+//    so normal chat like "oyage favourite movie eka mokakda" is NOT hijacked.
+const MOVIE_WORD = /(?:^|[\s,.!?])(?:movies?|films?|filims?|filem|cinema|moive|mov|මූවී|ෆිල්ම්\S*|ෆිලිම්\S*|චිත්‍රපට\S*|සිනමා\S*)(?=$|[\s,.!?])/i;
+const MOVIE_ASK = /(?:^|[\s,.!?])(?:danna|denna|dannako|dennako|dapan|dpn|oni|one|ona|onaa|oney|ganna|gannako|hoya\S*|balanna|send|download|dl|eka\s+eka|ewanna|ewapan|ewanawada|karanna|ඕන|ඕනේ|ඕනෙ|දාන්න|දෙන්න|දාපන්|ගන්න|හොයන්න|හොයලා|එවන්න|එවපන්|ඩවුන්ලෝඩ්|බලන්න)(?=$|[\s,.!?])/i;
+const MOVIE_FILLER = new Set(['hey', 'hi', 'hello', 'hay', 'ado', 'minu', 'minuu', 'ai', 'movie', 'movies', 'film', 'films', 'filim', 'filims', 'filem', 'moive', 'mov', 'cinema', 'eka', 'ekak', 'ekata', 'ekath', 'ekai', 'danna', 'denna', 'dannako', 'dennako', 'dapan', 'dpn', 'oni', 'one', 'ona', 'onaa', 'oney', 'mata', 'mama', 'mage', 'api', 'ganna', 'gannako', 'hoya', 'hoyala', 'hoyanna', 'hoyaganna', 'balanna', 'send', 'download', 'dl', 'ewanna', 'ewapan', 'karanna', 'please', 'plz', 'pls', 'ela', 'hari', 'ado', 'ko', 'kiyala', 'kiyalada', 'dennada', 'puluwanda', 'puluwan', 'the', 'a', 'me', 'give', 'want', 'need', 'i', 'to', 'watch', 'for', 'sinhala', 'sub', 'subtitle', 'subs', 'dubbed', 'full', 'hd', 'with', 'මට', 'මම', 'මගේ', 'එක', 'එකක්', 'එකත්', 'දාන්න', 'දෙන්න', 'දාපන්', 'ඕන', 'ඕනේ', 'ඕනෙ', 'ගන්න', 'හොයන්න', 'හොයලා', 'එවන්න', 'එවපන්', 'ඩවුන්ලෝඩ්', 'බලන්න', 'කරන්න', 'ෆිල්ම්', 'ෆිලිම්', 'මූවී', 'චිත්‍රපටය', 'චිත්‍රපටයක්', 'සිනමා', 'කියලා', 'ටිකක්', 'පැටියෝ', 'අනේ']);
+function movieRequest(text) {
+  const s = String(text || '').trim();
+  if (!MOVIE_WORD.test(s) || !MOVIE_ASK.test(s)) return '';
+  const keep = s.split(/\s+/).filter(w => {
+    const k = w.toLowerCase().replace(/^[,.!?:;"'“”()\-]+|[,.!?:;"'“”()\-]+$/g, '');
+    if (!k) return false;
+    return !(MOVIE_FILLER.has(k) || /^minu+$/i.test(k) || /^(මිනු|මිනූ)$/.test(k) || /^(ෆිල්ම්|ෆිලිම්|චිත්‍රපට|සිනමා|මූවී)/.test(k));
+  });
+  const q = keep.join(' ').trim();
+  return q.length >= 2 ? q.slice(0, 80) : '';
+}
+// Sinhala-script title ("මර්කෝ") -> English title for the movie sites, via the AI (falls back to the typed words)
+async function movieTitleEn(q) {
+  if (!/[඀-෿]/.test(q)) return q;
+  try {
+    const raw = await Promise.race([ai.ask(`Convert this movie / TV title, written in Sinhala letters, to its official English title. Answer with ONLY the English title, nothing else.\nTitle: ${q}\nEnglish title:`), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))]);
+    const t = String(raw).split('\n')[0].replace(/^["'“”\s]+|["'“”.\s]+$/g, '').slice(0, 80);
+    return t.length >= 2 && !/[඀-෿]/.test(t) ? t : q;
+  } catch { return q; }
+}
+
 
 // ------------------------------------------------------------
 //  ⚡ Minu runs commands  ("minu yt ..." / "minu antidelete on karanna" / "මිනු mode eka private කරන්න")
@@ -3422,6 +3448,20 @@ async function handleShaggyAi(ctx, chat, msg, p, sender) {
       if (sent?.key?.id) ids.add(sent.key.id);
       cmdSong(ctx, chat, msg, sq, { auto: true }).catch(e => console.error('Minu song error:', e?.message));
       return true;
+    }
+  }
+
+  // 🎬 "Minu, marco film eka denna"  ->  runs .cz <name>: list comes, they pick a number, the movie is sent
+  {
+    const mq = movieRequest(text);
+    if (mq) {
+      try {
+        if (cfg.typing) sock.sendPresenceUpdate('composing', chat).catch(() => {});
+        const title = await movieTitleEn(mq);
+        await sayAi(`🎬 හරි පැටියෝ! මිනු *${title}* හොයනවා... ටිකක් ඉන්න 💕✨\n_ලිස්ට් එක ආවම ඔයාට ඕන එකේ *අංකය* reply කරන්න, මම ෆිල්ම් එක එවන්නම් 🥰_`);
+        await run('cz', title);
+        return true;
+      } catch (e) { console.error('Minu movie error:', e?.message); ctx.aiBusy.delete(who); }
     }
   }
 
