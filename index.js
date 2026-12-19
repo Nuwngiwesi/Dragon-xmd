@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import dotenv from 'dotenv';
-import { router as pairRouter, autoReconnect, botCount, pairedCount, getMetrics } from './pair.js';
+import { router as pairRouter, autoReconnect, botCount, pairedCount, getMetrics, getLogoBuffer } from './pair.js';
 
 dotenv.config();
 EventEmitter.defaultMaxListeners = 200;
@@ -89,7 +89,7 @@ app.get('/analytics', (req, res) => {
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 // 📊 REAL numbers for the web page (nothing here is mock data)
-const VERSION = '1.00';   // shown on the web page (V1.00)
+const VERSION = '1.1.0';   // shown on the web page (V1.1.0)
 app.get('/api/stats', (req, res) => {
   const m = getMetrics(14);
   res.set('Cache-Control', 'no-store').json({
@@ -116,6 +116,12 @@ const page = name => {
 };
 app.get(['/', '/bot', '/pair', '/setting'], page('main.html'));
 app.get('/ai', page('ai.html'));
+// 🖼️ the bot's logo (cached copy) - the web pages use this so they never depend on a temporary image host
+app.get('/logo.png', (req, res) => {
+  const b = getLogoBuffer();
+  if (!b) return res.redirect(302, 'https://files.catbox.moe/q45ci3.png');
+  res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=3600' }).send(b);
+});
 
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
 
