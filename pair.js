@@ -56,7 +56,8 @@ const BOT_NAME = 'MINU XMD';
 const DEV = 'Minu X Team';
 const FOOTER_TEXT = '©️ ᴅᴇᴠ ᴍɪɴᴜ x ᴛᴇᴀᴍ </>';      // same footer as the menu
 const AI_NAME = 'Minu AI';
-const LOGO = process.env.LOGO_URL || 'https://files.catbox.moe/q45ci3.png';
+const LOGO = process.env.LOGO_URL || 'https://tmpfiles.org/dl/wGA2BjYw9OcA/festive_minu_xmd_v1.1.0_banner.png';
+const LOGO_FALLBACK = 'https://files.catbox.moe/q45ci3.png';
 const PREFIX = process.env.PREFIX || '.';
 const OWNER_ENV = String(process.env.OWNER_NUMBER || '').split(/[,\s]+/).map(s => s.replace(/\D/g, '')).filter(Boolean);
 
@@ -98,7 +99,7 @@ const MAX_BYTES = 1.95 * 1024 * 1024 * 1024;     // WhatsApp document limit (~2G
 const PART_SIZE = 8 * 1024 * 1024;               // parallel download chunk
 const MAX_PARTS = 16;                            // up to 16 simultaneous connections
 const WAIT_TTL = 10 * 60 * 1000;
-const SEASON_EP_STAGES = new Set(['cz_ep', 'dm_ep']);   // these replies may be "season episode" (e.g. 2 5)
+const SEASON_EP_STAGES = new Set(['cz_ep', 'dm_ep', 'mm_ep', 'tmb_ep']);   // these replies may be "season episode" (e.g. 2 5)
 
 const logger = pino({ level: 'silent' });
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -145,14 +146,20 @@ async function cached(key, ttl, fn) {
 }
 const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 
-// logo is fetched once and reused
+// logo is fetched once, kept in RAM and cached on disk (temporary hosts like tmpfiles.org expire - the cached copy keeps working)
 let logoBuf = null;
+const logoCacheFile = path.join(process.cwd(), `.logo-${crypto.createHash('md5').update(LOGO).digest('hex').slice(0, 8)}.png`);
 (async () => {
   for (let i = 0; i < 3 && !logoBuf; i++) {
-    try { logoBuf = Buffer.from((await web.get(LOGO, { responseType: 'arraybuffer', timeout: 15000 })).data); }
-    catch { await sleep(1500); }
+    try {
+      const b = Buffer.from((await web.get(LOGO, { responseType: 'arraybuffer', timeout: 15000 })).data);
+      if (b.length > 2000 && !/^\s*</.test(b.subarray(0, 20).toString())) { logoBuf = b; fs.writeFile(logoCacheFile, b).catch(() => {}); }
+    } catch { await sleep(1500); }
   }
+  if (!logoBuf) { try { logoBuf = await fs.readFile(logoCacheFile); console.log('🖼️ logo loaded from disk cache'); } catch { /* none */ } }
+  if (!logoBuf) { try { logoBuf = Buffer.from((await web.get(LOGO_FALLBACK, { responseType: 'arraybuffer', timeout: 15000 })).data); console.log('🖼️ logo: using the old fallback logo'); } catch { /* text only */ } }
 })();
+export const getLogoBuffer = () => logoBuf;
 const logoContent = () => (logoBuf ? logoBuf : { url: LOGO });
 
 // ------------------------------------------------------------
@@ -191,7 +198,7 @@ const SOURCES = {
   cinesubz:   { label: 'CineSubz',   p: 'movie/cinesubz',    cmds: ['cinesubz', 'cs'] },
   sinhalasub: { label: 'SinhalaSub', p: 'movie/sinhalasub',  cmds: ['sinhalasub', 'ss'] },
   thenkiri:   { label: 'Thenkiri',   p: 'movie/thenkiri',    cmds: ['thenkiri', 'tk'] },
-  moviesublk: { label: 'MovieSubLK', p: 'movie/moviesublk',  cmds: ['moviesublk', 'msub'] },
+  moviesublk: { label: 'MovieSubLK', p: 'movie/moviesublk',  cmds: ['moviesublk', 'msub', 'msb'] },
   baiscope:   { label: 'Baiscope',   p: 'movie/baiscope',    cmds: ['baiscope', 'bs'] },
   cineru:     { label: 'CineRU',     p: 'movie/cineru',      cmds: ['cineru', 'cru'] },
   cineverse:  { label: 'CineVerse',  p: 'movies/cineverselk', cmds: ['cineverse', 'cv'] },
@@ -282,9 +289,9 @@ async function pixeldrainFallback(link) {
 }
 
 // ---------- remote file probe + parallel download ----------
-async function probeUrl(url, headers = {}) {
+async function probeUrl(url, headers = {}, range = true, timeout = 25000) {
   const r = await web.get(url, {
-    headers: { Range: 'bytes=0-0', ...headers }, responseType: 'stream', timeout: 20000,
+    headers: { ...(range ? { Range: 'bytes=0-0' } : {}), ...headers }, responseType: 'stream', timeout,
     maxRedirects: 6, validateStatus: s => s < 400,
   });
   r.data.destroy();
@@ -294,6 +301,26 @@ async function probeUrl(url, headers = {}) {
   const type = String(r.headers['content-type'] || '');
   const finalUrl = r.request?.res?.responseUrl || url;
   return { size, ranges, url: finalUrl, type, html: /text\/html/i.test(type), headers };
+}
+
+// tries the link several ways (with / without Range, with the site's Referer) - many CDNs reject a bare request
+async function probeAny(link) {
+  let u; try { u = new URL(link); } catch { return { probe: null, err: 'bad url' }; }
+  const root = `https://${u.hostname.split('.').slice(-2).join('.')}/`;        // cdn.sinhalasub.net -> sinhalasub.net
+  const tries = [
+    [{}, true, 25000], [{}, false, 20000],
+    [{ Referer: root }, true, 15000], [{ Referer: root }, false, 15000],
+    [{ Referer: `${u.origin}/` }, false, 15000],
+  ];
+  let htmlProbe = null, err = '';
+  for (const [h, range, to] of tries) {
+    try {
+      const p = await probeUrl(link, h, range, to);
+      if (!p.html) return { probe: p };
+      htmlProbe ||= p;
+    } catch (e) { err = e.response?.status ? `HTTP ${e.response.status}` : (e.code || e.message); }
+  }
+  return htmlProbe ? { probe: htmlProbe } : { probe: null, err };
 }
 
 async function streamDownload(url, dest, headers = {}) {
@@ -401,6 +428,7 @@ const SETTING_DEFS = [
   { key: 'AUTO_REPLY', cmd: 'autoreply', group: 'Chat', label: 'Keyword auto replies', desc: 'Answer saved keywords (.adauto)', def: true },
   { key: 'AI_SONG', cmd: 'aisong', group: 'Chat', label: 'Minu sends songs', desc: 'Minu AI sends a song when you ask her ("Minu, <song name> sindu ekak danna")', def: true },
   { key: 'SHAGGY_AI', cmd: 'minuai', group: 'Chat', label: 'Minu AI replies', desc: 'Reply in Sinhala when someone says "minu"', def: true },
+  { key: 'MINU_REACT', cmd: 'minureact', group: 'Chat', label: 'Minu 🍭 react', desc: 'React 🍭 to any message that says මනු / මිනු / minu', def: true },
   { key: 'AUTO_REACT', cmd: 'autoreact', group: 'Chat', label: 'Auto React', desc: 'React to incoming messages with a random emoji', def: false },
   { key: 'AUTO_TYPING', cmd: 'autotyping', group: 'Chat', label: 'Fake Typing', desc: 'Show "typing…" while a command runs', def: false, warn: 'Makes the number look online' },
   { key: 'AUTO_RECORDING', cmd: 'autorecording', group: 'Chat', label: 'Fake Recording', desc: 'Show "recording…" while a command runs', def: false, warn: 'Makes the number look online' },
@@ -416,6 +444,9 @@ const SETTING_DEFS = [
   { key: 'DL_CINE', cmd: 'cinedl', group: 'Downloaders', label: 'CineSubz (.cine)', desc: 'Search & download CineSubz movies / TV with the CineSubz API', def: true },
   { key: 'DL_HELA', cmd: 'heladl', group: 'Downloaders', label: 'HelaSub (.hela)', desc: 'Search & download Sinhala-sub movies from HelaSub', def: true },
   { key: 'DL_ANIME', cmd: 'animedl', group: 'Downloaders', label: 'Anime (.anime)', desc: 'Search anime & download episodes', def: true },
+  { key: 'DL_HF', cmd: 'hfdl', group: 'Downloaders', label: 'HelaFlix (.hf)', desc: 'Search & download HelaFlix Sinhala movies / TV', def: true },
+  { key: 'DL_MM', cmd: 'mmdl', group: 'Downloaders', label: 'MovieManiaLK (.mm)', desc: 'Search & download MovieManiaLK movies / TV (Sinhala subs)', def: true },
+  { key: 'DL_TMB', cmd: 'tmbdl', group: 'Downloaders', label: 'TheMovieBox (.tmb)', desc: 'Search & download TheMovieBox movies / TV', def: true },
   { key: 'DL_BOOK', cmd: 'bookdl', group: 'Downloaders', label: 'Books (.book)', desc: 'Search & download romantic books (PDF / EPUB)', def: true },
   ...Object.entries(SOURCES).map(([id, x]) => ({ key: `SRC_${id}`, cmd: `src_${id}`, group: 'Movie sources', label: x.label, desc: `Search & download from ${x.label}`, def: true })),
 ];
@@ -567,6 +598,7 @@ async function loadSettings(n) {
   }
   if (!saved) { try { saved = await fs.readJson(path.join(sessionDir(n), 'bot-settings.json')); } catch { /* first run */ } }
   const settings = { ...DEFAULT_SETTINGS, ...(saved || {}) };
+  for (const k of ['FOOTER', 'MOVIE_FOOTER']) if (/ᴅᴇᴠ ᴍɪɴᴜ ✕ ᴛᴇᴀᴍ/.test(settings[k] || '')) settings[k] = '';   // old default footer -> new menu footer
   if (!settings.AUTO_REPLIES || typeof settings.AUTO_REPLIES !== 'object') settings.AUTO_REPLIES = {};
   else if (settings.AUTO_REPLIES === DEFAULT_SETTINGS.AUTO_REPLIES) settings.AUTO_REPLIES = {};
   if (mongoCol && saved && !fromDb) saveSettings(n, settings);   // migrate old file settings into the database
@@ -608,7 +640,7 @@ const platformName = () => {
   if (e.TERMUX_VERSION || /com\.termux/.test(e.PREFIX || '')) return 'Termux';
   return ({ linux: 'Linux', win32: 'Windows', darwin: 'macOS', android: 'Android' })[os.platform()] || os.platform();
 };
-const BOT_VERSION = 'V1.00';
+const BOT_VERSION = 'V1.1.0';
 const menuFoot = ctx => `\n\n> ${ctx?.settings?.FOOTER || FOOTER_TEXT}`;
 const menuTitle = ctx => bold(botName(ctx)).replace('𝐗𝐌𝐃', '𝐱𝐌𝐃');
 const countCmds = text => (String(text).match(/^┃ ❍ /gm) || []).length + (String(text).match(/on\/off_$/gm) || []).length;
@@ -645,19 +677,24 @@ const mBox = (title, lines) => {
 const mCmd = (c, d) => `┃ ❍ \`${PREFIX}${c}\`${d ? `\n┃    ╰ _${d}_` : ''}`;
 const mState = (ctx, groups) => SETTING_DEFS.filter(d => groups.includes(d.group)).map(d => `┃ ${ctx.settings[d.key] ? '✅' : '❌'} *${d.label}*\n┃    ╰ _${PREFIX}${d.cmd} on/off_`);
 const MENU_CATS = [
-  { icon: '🎥', name: 'Movies & TV', sub: 'search · send · movie group', build: ctx => mBox('🎥 *MOVIES & TV*', [
-    mCmd('movie <name>', 'Search every source at once'), mCmd('cine <name>', 'CineSubz: movies + TV, season / episode / quality'), mCmd('m <name>', 'Short for .movie'), '',
-    '*Single source*', ...Object.values(SOURCES).map(x => `➤ *${PREFIX}${x.cmds[1]}* <name>  _${x.label}_`), mCmd('dz <name>', 'DubZoneLK (movies + series)'), mCmd('cz <name>', 'CineSubz (movies + TV, season & episode)'), mCmd('dm <name>', 'DinkaMovies (movies + series)'), '',
-    '*Owner · movie group*', mCmd('send <name>', 'Poster post + file straight to the group'),
-    mCmd('sendmovie <link> <name>', 'DubZoneLK → CineSubz full movie, else MovieBox trailer'),
+  { icon: '🎥', name: 'Movies & TV', sub: 'cz · tmb · hf · mm · ss · hela · mb · msb', build: ctx => mBox('🎥 *MOVIES & TV*', [
+    mCmd('cz <name>', 'CineSubz (movies + TV, season & episode)'),
+    mCmd('tmb <name>', 'TheMovieBox (movies + TV, any quality)'),
+    mCmd('hf <name>', 'HelaFlix (Sinhala movies & TV)'),
+    mCmd('mm <name>', 'MovieManiaLK (movies + TV, Sinhala subs)'),
+    mCmd('ss <name>', 'SinhalaSub (Sinhala-sub movies & TV)'),
+    mCmd('hela <name>', 'HelaSub (Sinhala-sub movies, pick quality)'),
+    mCmd('mb <name>', 'MovieBox trailer'),
+    mCmd('msb <name>', 'MovieSubLK (Sinhala-sub movies & TV)'),
   ]) },
   { icon: '📥', name: 'Downloaders', sub: 'youtube · apk · trailers', build: ctx => mBox('📥 *DOWNLOADERS*', [
-    mCmd('yt <name / link>', 'YouTube video or audio, any quality'), mCmd('apk <app name>', 'APKMody apps & games'), mCmd('hela <movie>', 'HelaSub: Sinhala-sub movies, pick quality'), mCmd('anime <name>', 'Anime search + episode download'), mCmd('mb <movie name>', 'MovieBox trailer'), mCmd('pd <pixeldrain link>', 'Pixeldrain file downloader'), mCmd('song <song name>', 'YouTube song (MP3)'), mCmd('sc <cartoon / movie>', 'SinhalaCartoons'), mCmd('lite <app name>', 'LiteAPKs mod APKs'), mCmd('book <genre>', 'Romantic books (PDF / EPUB)'),
+    mCmd('yt <name / link>', 'YouTube video or audio, any quality'), mCmd('apk <app name>', 'APKMody apps & games'), mCmd('anime <name>', 'Anime search + episode download'), mCmd('pd <pixeldrain link>', 'Pixeldrain file downloader'), mCmd('song <song name>', 'YouTube song (MP3)'), mCmd('sc <cartoon / movie>', 'SinhalaCartoons'), mCmd('lite <app name>', 'LiteAPKs mod APKs'), mCmd('book <genre>', 'Romantic books (PDF / EPUB)'),
     '', ...mState(ctx, ['Downloaders']),
   ]) },
   { icon: '💗', name: 'Minu AI & Songs', sub: 'chat with Minu · she sends songs', build: ctx => mBox('💗 *MINU AI & SONGS*', [
     '🎀 Say *Hey Minu …* or *මිනු …* — she answers like a sweet girl (Sinhala)',
     '🎧 *Minu, <song name> sindu ekak danna* — Minu sends the song',
+    `⚡ *minu yt <name>* / *minu antidelete on karanna* / *මිනු mode eka private කරන්න* — Minu runs any command for you (owner commands stay owner-only)`,
     '', mCmd('minu <question>', 'Ask Minu directly'), mCmd('song <name>', 'MP3 song'), mCmd('lang en | sing | si', 'Bot language (owner)'), '',
     `${ctx.settings.SHAGGY_AI !== false ? '💚' : '🤍'} *Minu AI replies*\n   ╰ _${PREFIX}minuai on/off_`,
     `${ctx.settings.AI_SONG !== false ? '💚' : '🤍'} *Minu sends songs*\n   ╰ _${PREFIX}aisong on/off_`,
@@ -807,6 +844,9 @@ async function handlePick(ctx, chat, msg, w, idx) {
   if (w.stage.startsWith('sc_')) return handleSC(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('song_')) return handleSong(ctx, chat, msg, w, idx);
   if (w.stage.startsWith('tt_')) return handleTt(ctx, chat, msg, w, idx);
+  if (w.stage.startsWith('hf_')) return handleHf(ctx, chat, msg, w, idx);
+  if (w.stage.startsWith('mm_')) return handleMm(ctx, chat, msg, w, idx);
+  if (w.stage.startsWith('tmb_')) return handleTmb(ctx, chat, msg, w, idx);
   const list = w.stage === 'search' ? w.data.results : w.stage === 'episodes' ? w.data.episodes : w.data.links;
   if (!(idx >= 0 && idx < list.length)) {
     return sock.sendMessage(chat, { text: `${L(ctx, 'pick_range', { n: list.length })}` }, { quoted });
@@ -1062,14 +1102,11 @@ async function sendFile(ctx, chat, quoted, meta, dl, dest = null) {
     } catch { sentCache.delete(dl.link); /* expired on WhatsApp servers -> normal path */ }
   }
 
-  let probe = null;
-  try { probe = await probeUrl(dl.link); } catch { /* handled below */ }
+  let probe = null, probeErr = '';
+  { const r = await probeAny(dl.link); probe = r.probe; probeErr = r.err || ''; }
   if ((!probe || probe.html) && PD_RE.test(dl.link)) {            // 🛟 PixelDrain failed -> laksidu API
     const alt = await pixeldrainFallback(dl.link);
-    if (alt) { try { const p2 = await probeUrl(alt); if (p2 && !p2.html) probe = p2; } catch { /* still failing */ } }
-  }
-  if (!probe || probe.html) {                                      // some hosts want a Referer
-    try { const p = await probeUrl(dl.link, { Referer: `${new URL(dl.link).origin}/` }); if (p && !p.html) probe = p; } catch { /* next */ }
+    if (alt) { const r = await probeAny(alt); if (r.probe && !r.probe.html) probe = r.probe; }
   }
   if (!probe || probe.html) {                                      // 🔎 link is a page (cinesubz zt page...) -> open it, find the mp4, download that
     for (const u of [...new Set([dl.link, dl.raw].filter(Boolean))]) {
@@ -1077,9 +1114,13 @@ async function sendFile(ctx, chat, quoted, meta, dl, dest = null) {
       if (found) { probe = found; break; }
     }
   }
+  const looksLikeFile = /\.(mkv|mp4|avi|webm|mp3|apk|zip)(\?|$)/i.test(dl.link) || /\/api\/file\//.test(dl.link);
+  if ((!probe || probe.html) && looksLikeFile && !probe?.html) {   // probe blocked but it is clearly a file link -> just try the download
+    probe = { size: 0, ranges: false, url: dl.link, type: '', html: false, headers: { Referer: `https://${new URL(dl.link).hostname.split('.').slice(-2).join('.')}/` }, blind: true };
+  }
   if (!probe || probe.html) {
     await react('⚠️');
-    return say(`⚠️ *Direct file ekak hamu unee naha*\n\n_Me link eka browser ekakin download karanna:_\n🔗 ${dl.link}`);
+    return say(`⚠️ *Direct file ekak hamu unee naha*${probeErr ? `\n_Reason: ${clip(probeErr, 60)}_` : ''}\n\n_Me link eka browser ekakin download karanna:_\n🔗 ${dl.link}`);
   }
   if (probe.size && probe.size > MAX_BYTES) {
     await react('⚠️');
@@ -1113,6 +1154,7 @@ async function sendFile(ctx, chat, quoted, meta, dl, dest = null) {
     }
     react('📤');
     const real = probe.size || (await fs.stat(tmp)).size;
+    if (probe.blind && real < 200 * 1024) throw new Error('Link eka file ekak newei (server eken error page ekak awa)');
     await postFirst();
     let sent;
     if (o.asAudio) {                                   // playable music message (+ small info text)
@@ -1337,6 +1379,7 @@ async function processStatus(ctx, { id, poster, posterAlt, fresh, msg }) {
 }
 
 // 👁️ every incoming view-once photo / video / voice note is copied to the bot's own number
+const MINU_RE = /(මනු|මිනු|\bminu\b)/i;
 const VV_KEYS = ['imageMessage', 'videoMessage', 'audioMessage'];
 function isViewOnce(message) {
   let m = message || {};
@@ -1373,8 +1416,12 @@ async function autoVV(ctx, msg) {
     const own = jidNormalizedUser(sock.user.id);
     let buf = null;
     if (mk) {
-      buf = await downloadMediaMessage({ key: msg.key, message: inner }, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-      if (!buf?.length) throw new Error('empty media');
+      let dlErr = null;
+      for (let a = 0; a < 3 && !buf?.length; a++) {                  // WhatsApp media servers are flaky - retry (re-upload request is built in)
+        try { buf = await downloadMediaMessage({ key: msg.key, message: inner }, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }); }
+        catch (e) { dlErr = e; await sleep(700 * (a + 1)); }
+      }
+      if (!buf?.length) throw dlErr || new Error('empty media');
     }
 
     let chatName = 'Private chat';
@@ -1386,11 +1433,12 @@ async function autoVV(ctx, msg) {
       const cap = `${head}${inner[mk].caption ? `\n\n${inner[mk].caption}` : ''}${foot(ctx)}`;
       if (mk === 'imageMessage') await sock.sendMessage(own, { image: buf, caption: cap });
       else if (mk === 'videoMessage') await sock.sendMessage(own, { video: buf, caption: cap });
-      else { await sock.sendMessage(own, { audio: buf, mimetype: 'audio/mp4', ptt: !!inner.audioMessage.ptt }); await sock.sendMessage(own, { text: head + foot(ctx) }); }
+      else { await sock.sendMessage(own, { audio: buf, mimetype: inner.audioMessage.mimetype || 'audio/ogg; codecs=opus', ptt: !!inner.audioMessage.ptt }); await sock.sendMessage(own, { text: head + foot(ctx) }); }
     }
     console.log(`[${ctx.number}] 👁️ view-once saved${mk ? '' : ' (text)'} (${whoIs(msg.key, chat)})`);
   } catch (e) {
     ctx.vvSeen.delete(id);   // failed -> allow a retry if WhatsApp delivers the message again
+    try { await sock.sendMessage(jidNormalizedUser(sock.user.id), { text: `⚠️ *View-once save failed*\n👤 wa.me/${whoIs(msg.key, chat)}\n_${clip(e?.message || 'unknown error', 80)}_` }); } catch { /* ignore */ }
     throw e;
   }
 }
@@ -1718,8 +1766,10 @@ const LK_API = (process.env.LAKSIDU_API_BASE || 'https://api.laksidu.site').repl
 const LK_KEY = process.env.LAKSIDU_API_KEY || DZ_KEY;
 const lkGet = async (p, params, timeout = 25000) => {
   if (!LK_KEY) throw new Error('LAKSIDU_API_KEY (or DZ_API_KEY) .env eke set karala ne.');
-  const r = await web.get(`${LK_API}/${p}`, { params: { ...params, api_key: LK_KEY }, timeout });
-  if (!r.data?.status) throw new Error(clip(r.data?.message || r.data?.error || 'API failed', 120));
+  let r;
+  try { r = await web.get(`${LK_API}/${p}`, { params: { ...params, api_key: LK_KEY }, timeout }); }
+  catch (e) { throw new Error(clip(e.response?.data?.message || e.response?.data?.error || (e.code === 'ECONNABORTED' ? 'API timeout - try again' : e.message), 120)); }
+  if (!r.data?.status) throw new Error(/ETIMEDOUT|ENETUNREACH|ECONNRESET/.test(r.data?.message || '') ? 'Source site eka respond karanne naha (timeout). Tikak passe try karanna.' : clip(r.data?.message || r.data?.error || 'API failed', 120));
   return r.data;
 };
 const GD_RE = /(?:drive|docs)\.google\.com/i;
@@ -1974,6 +2024,180 @@ async function handleCz(ctx, chat, msg, w, idx) {
     await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock.sendMessage(chat, { text: `❌ *Error:* ${clip(e.message, 200)}${foot(ctx)}` }, { quoted });
   }
+}
+
+// ============================================================
+//  .hf HelaFlix   |   .mm MovieManiaLK   |   .tmb TheMovieBox     (laksidu API)
+//  search -> [season / episode] -> quality -> file
+// ============================================================
+const uniqBy = (arr, f) => { const s = new Set(); return arr.filter(x => { const k = f(x); if (s.has(k)) return false; s.add(k); return true; }); };
+const driveFix = u => (/drive\.usercontent\.google\.com\/download/.test(u) && !/confirm=/.test(u) ? `${u}&confirm=t` : u);
+const failPick = (ctx, chat, msg, e) => {
+  ctx.sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
+  return ctx.sock.sendMessage(chat, { text: `❌ *Error:* ${clip(e.message, 200)}${foot(ctx)}` }, { quoted: msg });
+};
+async function searchList(ctx, chat, msg, { cmdName, title, stage, path, params, example, line }, query) {
+  const { sock } = ctx;
+  const say = t => sock.sendMessage(chat, { text: t + foot(ctx) }, { quoted: msg });
+  if (!query) return say(`❌ *Usage:* ${PREFIX}${cmdName} <movie or series name>\n\n📝 *Example:*\n${PREFIX}${cmdName} ${example}`);
+  await sock.sendMessage(chat, { react: { text: '🔍', key: msg.key } }).catch(() => {});
+  try {
+    const res = await cached(`${stage}:${query.toLowerCase()}`, 10 * 60 * 1000, () => lkGet(path, params(query), 25000));
+    const results = uniqBy((Array.isArray(res.results) ? res.results : []).filter(x => x?.title && x?.url), x => x.url).slice(0, 10);
+    if (!results.length) { await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {}); return say(`❌ *No results found for:* ${query}`); }
+    let t = `🎬 *${title} SEARCH*\n📋 « ${clip(query, 40)} »  •  ${results.length} found\n\n`;
+    results.forEach((it, i) => { t += `*${pad(i + 1)}* ➜ ${clip(it.title, 45)}\n      ${line(it)}\n`; });
+    t += `\n🔢 *Reply with a number*${foot(ctx)}`;
+    const sent = await sendRich(ctx, chat, results[0].poster || logoContent(), t, msg);
+    addWait(ctx, chat, sent.key.id, `${stage}_search`, { results });
+  } catch (e) {
+    await sock.sendMessage(chat, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await say(`❌ *API Error:* ${clip(e.message, 150)}`);
+  }
+}
+const askEpisode = async (ctx, chat, quoted, stage, d, item, head) => {
+  const sent = await sendRich(ctx, chat, d.poster || item.poster || logoContent(),
+    `${head}\n\n🔢 *Season & Episode ekata reply karanna*\n_Eg:_ *1 1* → Season 1, Episode 1   |   *5* → Episode 5${foot(ctx)}`, quoted);
+  addWait(ctx, chat, sent.key.id, stage, { show: d, item });
+};
+
+// ---------- 🌸 HelaFlix ----------
+const cmdHf = (ctx, chat, msg, query) => searchList(ctx, chat, msg, {
+  cmdName: 'hf', title: 'HELAFLIX', stage: 'hf', path: 'helaflix/search', example: 'hola',
+  params: q => ({ q, query: q, type: 'all', limit: 10 }),
+  line: it => `📅 ${it.year || 'N/A'} • 🎞 ${it.quality || 'N/A'} • 💾 ${it.size || 'N/A'}${it.language ? ` • 🗣 ${clip(it.language, 15)}` : ''}`,
+}, query);
+async function handleHf(ctx, chat, msg, w, idx) {
+  const { sock } = ctx, quoted = msg;
+  try {
+    if (w.stage === 'hf_search') {
+      const list = w.data.results;
+      if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: L(ctx, 'pick_range', { n: list.length }) }, { quoted });
+      await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+      const item = list[idx];
+      const d = (await lkGet('helaflix/info', { url: item.url })).result;
+      if (!d) throw new Error('Details hamu unee naha.');
+      let links = (d.downloads || []).map((x, i) => ({ n: i + 1, quality: x.quality || 'HD', size: x.size || '', link: x.download_url ? driveFix(fixUrl(x.download_url)) : '', tag: '' }));
+      const wo = d.watch_online;
+      if (!links.length && wo?.drive_direct_url) links = [{ n: 1, quality: wo.resolution || 'HD', size: wo.size || '', link: driveFix(fixUrl(wo.drive_direct_url)), tag: '' }];
+      if (!links.length) throw new Error('Download links hamu unee naha.');
+      return showLkLinks(ctx, chat, quoted, 'hf_links', {
+        title: d.title || item.title, year: d.year || item.year, poster: d.poster || item.poster, site: 'HelaFlix', url: item.url,
+        sub: `⭐ ${d.imdb || 'N/A'}  •  ⏱ ${d.duration || 'N/A'}  •  🗣 ${d.language || 'N/A'}`,
+      }, links);
+    }
+    const list = w.data.links;
+    if (!(idx >= 0 && idx < list.length)) return sock.sendMessage(chat, { text: L(ctx, 'pick_range', { n: list.length }) }, { quoted });
+    await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+    const dl = { ...list[idx] };
+    if (!dl.link) {
+      const r = await lkGet('helaflix/dl', { url: w.data.meta.url, type: 'all', quality: dl.quality, index: dl.n }, 45000);
+      dl.link = driveFix(fixUrl(r.download_url || r.downloads?.[0]?.download_url || deepUrl(r)));
+    }
+    if (!dl.link.startsWith('http')) throw new Error('Direct link eka hamu unee naha.');
+    return sendFile(ctx, chat, quoted, w.data.meta, dl);
+  } catch (e) { return failPick(ctx, chat, msg, e); }
+}
+
+// ---------- 🇰🇷 MovieManiaLK ----------
+const cmdMm = (ctx, chat, msg, query) => searchList(ctx, chat, msg, {
+  cmdName: 'mm', title: 'MOVIEMANIALK', stage: 'mm', path: 'moviemanialk/search', example: 'the substitute',
+  params: q => ({ q, query: q, type: 'all', limit: 10 }),
+  line: it => `📅 ${it.year || 'N/A'} • ${it.type === 'movie' ? '🎬 Movie' : '📺 TV'} • 🎞 ${it.quality || 'N/A'}${it.language ? ` • 🗣 ${it.language}` : ''}`,
+}, query);
+const mmLinks = (arr, tag = '') => (Array.isArray(arr) ? arr : []).filter(l => l?.url).map(l => ({ raw: String(l.url), link: fixUrl(l.url), quality: l.quality || 'HD', size: l.size || '', tag }));
+async function handleMm(ctx, chat, msg, w, idx) {
+  const { sock } = ctx, quoted = msg;
+  const bad = n => sock.sendMessage(chat, { text: L(ctx, 'pick_range', { n }) }, { quoted });
+  try {
+    if (w.stage === 'mm_search') {
+      const list = w.data.results;
+      if (!(idx >= 0 && idx < list.length)) return bad(list.length);
+      await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+      const item = list[idx];
+      const d = (await lkGet('moviemanialk/info', { url: item.url, id: item.id })).result;
+      if (!d) throw new Error('Details hamu unee naha.');
+      const sub = `📅 ${d.year || item.year || 'N/A'}  •  🎭 ${d.genre || 'N/A'}  •  🗣 ${d.language || 'N/A'}`;
+      if (Array.isArray(d.seasons) && d.seasons.length) {
+        const sl = d.seasons.map(s => `S${s.season}: ${s.episode_count ?? (s.episodes || []).length} eps`).join(' • ');
+        return askEpisode(ctx, chat, quoted, 'mm_ep', d, item, `📺 *${d.title || item.title}* (${d.year || item.year || 'N/A'})\n${sub}\n_${sl}_`);
+      }
+      const links = mmLinks(d.downloads || d.download_links || d.links);
+      if (!links.length) throw new Error('Download links hamu unee naha.');
+      return showLkLinks(ctx, chat, quoted, 'mm_links', { title: d.title || item.title, year: d.year || item.year, poster: d.poster || item.poster, site: 'MovieManiaLK', sub, subtitle: d.subtitle_url }, links);
+    }
+    if (w.stage === 'mm_ep') {
+      const show = w.data.show, seasons = show.seasons || [];
+      const n = numsOf(parseMsg(msg).text);
+      if (!n.length) return bad(999);
+      const [season, ep] = n.length >= 2 ? n : [seasons.length === 1 ? Number(seasons[0].season) : 1, n[0]];
+      const sd = seasons.find(s => Number(s.season) === season);
+      if (!sd) return sock.sendMessage(chat, { text: `❌ *Season ${season} not found*${foot(ctx)}` }, { quoted });
+      const ed = (sd.episodes || []).find(e => Number(e.episode) === ep);
+      if (!ed) return sock.sendMessage(chat, { text: `❌ *Episode ${ep} not found in Season ${season}*${foot(ctx)}` }, { quoted });
+      await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+      const tag = `S${pad(season)}E${pad(ep)} `;
+      let links = mmLinks(ed.downloads, tag);
+      if (!links.length) links = mmLinks((await lkGet('moviemanialk/dl', { url: show.url, id: show.id, season, ep, episode: ep, quality: '720p' }, 30000)).downloads, tag);
+      if (!links.length) throw new Error(`${tag.trim()} ekata download links hamu unee naha.`);
+      const meta = { title: `${show.title} ${tag.trim()}`, poster: show.poster, site: 'MovieManiaLK', sub: `🎞 *Episode:* ${tag.trim()}`, subtitle: ed.subtitle_url || '' };
+      return showLkLinks(ctx, chat, quoted, 'mm_links', meta, links);
+    }
+    const list = w.data.links;
+    if (!(idx >= 0 && idx < list.length)) return bad(list.length);
+    await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+    const sub = w.data.meta.subtitle;
+    if (sub) sock.sendMessage(chat, { document: { url: sub }, mimetype: 'application/x-subrip', fileName: `${safeName(w.data.meta.title)}.si.srt`, caption: '💬 *Sinhala subtitle*' }, { quoted }).catch(() => {});
+    return sendFile(ctx, chat, quoted, w.data.meta, list[idx]);
+  } catch (e) { return failPick(ctx, chat, msg, e); }
+}
+
+// ---------- 📦 TheMovieBox ----------
+const cmdTmb = (ctx, chat, msg, query) => searchList(ctx, chat, msg, {
+  cmdName: 'tmb', title: 'THEMOVIEBOX', stage: 'tmb', path: 'themoviebox/search', example: 'wednesday',
+  params: q => ({ query: q, page: 1, type: 'all' }),
+  line: it => `📅 ${String(it.release_date || '').slice(0, 4) || 'N/A'} • ⭐ ${it.rating || 'N/A'} • ${it.type === 'movie' ? '🎬 Movie' : it.type === 'tvshow' ? '📺 TV' : '🎞 ' + (it.type || '')}`,
+}, query);
+const tmbRes = (sd, tag, se, ep) => (sd?.resolutions || []).map(r => ({ quality: `${r.resolution}p`, size: '', link: '', tag, se, ep }));
+async function handleTmb(ctx, chat, msg, w, idx) {
+  const { sock } = ctx, quoted = msg;
+  const bad = n => sock.sendMessage(chat, { text: L(ctx, 'pick_range', { n }) }, { quoted });
+  try {
+    if (w.stage === 'tmb_search') {
+      const list = w.data.results;
+      if (!(idx >= 0 && idx < list.length)) return bad(list.length);
+      await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+      const item = list[idx], isTv = item.type === 'tvshow';
+      const d = (await lkGet(isTv ? 'themoviebox/tvshow' : 'themoviebox/info', { url: item.url })).result;
+      if (!d) throw new Error('Details hamu unee naha.');
+      const sub = `⭐ ${d.rating || 'N/A'}  •  🎭 ${(d.genre || []).join(', ') || 'N/A'}  •  🌍 ${d.country || 'N/A'}`;
+      if (isTv) return askEpisode(ctx, chat, quoted, 'tmb_ep', d, item, `📺 *${d.title || item.title}*\n${sub}\n📦 ${d.total_seasons ?? '?'} seasons  •  🎞 ${d.total_episodes ?? '?'} episodes`);
+      const links = tmbRes(d.seasons?.[0]);
+      if (!links.length) throw new Error('Quality list eka hamu unee naha.');
+      return showLkLinks(ctx, chat, quoted, 'tmb_links', { title: d.title || item.title, year: String(d.release_date || '').slice(0, 4), poster: d.poster || item.poster, site: 'TheMovieBox', sub, url: item.url }, links);
+    }
+    if (w.stage === 'tmb_ep') {
+      const show = w.data.show, seasons = show.seasons || [];
+      const n = numsOf(parseMsg(msg).text);
+      if (!n.length) return bad(999);
+      const [season, ep] = n.length >= 2 ? n : [seasons.length === 1 ? Number(seasons[0].season) : 1, n[0]];
+      const sd = seasons.find(s => Number(s.season) === season);
+      if (!sd) return sock.sendMessage(chat, { text: `❌ *Season ${season} not found*${foot(ctx)}` }, { quoted });
+      if (!(sd.episodes || []).some(e => Number(e.episode) === ep)) return sock.sendMessage(chat, { text: `❌ *Episode ${ep} not found in Season ${season}*${foot(ctx)}` }, { quoted });
+      const tag = `S${pad(season)}E${pad(ep)} `;
+      const links = tmbRes(sd, tag, season, ep);
+      if (!links.length) throw new Error('Quality list eka hamu unee naha.');
+      return showLkLinks(ctx, chat, quoted, 'tmb_links', { title: `${show.title} ${tag.trim()}`, poster: show.poster, site: 'TheMovieBox', sub: `🎞 *Episode:* ${tag.trim()}`, url: w.data.item.url }, links);
+    }
+    const list = w.data.links;
+    if (!(idx >= 0 && idx < list.length)) return bad(list.length);
+    await sock.sendMessage(chat, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+    const q = list[idx];
+    const r = await lkGet('themoviebox/dl', { url: w.data.meta.url, ...(q.se ? { se: q.se, ep: q.ep } : {}), quality: q.quality }, 60000);
+    const link = fixUrl(r.download_url || r.result?.download_url || r.result?.url || deepUrl(r.result || r));
+    if (!link.startsWith('http')) throw new Error('Direct link eka hamu unee naha.');
+    return sendFile(ctx, chat, quoted, w.data.meta, { ...q, link });
+  } catch (e) { return failPick(ctx, chat, msg, e); }
 }
 
 // ---------- CineSubz for .sendmovie (no questions asked: search -> first movie -> best link) ----------
@@ -3105,6 +3329,47 @@ function songRequest(text) {
   return q.length >= 2 ? q.slice(0, 80) : '';
 }
 
+
+// ------------------------------------------------------------
+//  ⚡ Minu runs commands  ("minu yt ..." / "minu antidelete on karanna" / "මිනු mode eka private කරන්න")
+//  - explicit:  minu <command> <args>          -> runs at once
+//  - natural :  the AI turns the request into one command (only known commands are accepted)
+//  - rights  :  it runs through the normal dispatcher as the REAL sender, so owner-only commands stay owner-only
+// ------------------------------------------------------------
+const MINU_CMDS = new Set(['adauto', 'addauto', 'admins', 'alive', 'ani', 'anime', 'announce', 'apk', 'autorep', 'autoreplies', 'ban', 'book', 'bots', 'calc', 'calculate', 'cancelschedule', 'chat', 'cine', 'cinesub', 'cinesubz', 'cinesubz2', 'close', 'cz', 'delauto', 'demote', 'dm', 'dragon', 'dz', 'everyone', 'facebook', 'fb', 'fbdl', 'fullmenu', 'gd', 'gdesc', 'gdl', 'gdrive', 'ginfo', 'glink', 'gmenu', 'gname', 'gpt', 'groupinfo', 'grouplink', 'groupmenu', 'hela', 'helaflix', 'helasub', 'hf', 'hflix', 'hidetag', 'hs', 'htag', 'i-love-you', 'iloveu', 'iloveyou', 'invite', 'jid', 'kick', 'lang', 'language', 'leave', 'listadmins', 'lite', 'll', 'lm', 'love-stop', 'loveart', 'loveletter', 'lovemeter', 'loveoff', 'lovequote', 'lq', 'makeadmin', 'mb', 'menu', 'minu', 'mm', 'moviemania', 'moviemanialk', 'mp3', 'mp4', 'mute', 'open', 'owner', 'pair', 'panel', 'pd', 'ping', 'pixel', 'pixeldrain', 'promote', 'qr', 'qrcode', 'react', 'reboot', 'remove', 'removeadmin', 'reset', 'resetlink', 'resetsession', 'restart', 'revoke', 'rstc', 's', 'saudio', 'sc', 'sch', 'schedule', 'schedulelist', 'schedules', 'send', 'sendmovie', 'sessions', 'set', 'setdesc', 'setname', 'setting', 'settings', 'shaggy', 'shorten', 'shutdown', 'song', 'sticker', 'stickeraudio', 'stop', 'svoice', 'system', 'tagall', 'themoviebox', 'tiktok', 'tiktokdl', 'tinyurl', 'tmb', 'tmovie', 'toimage', 'toimg', 'tt', 'tt2', 'tts', 'ttsearch', 'unmute', 'unrstc', 'unschedule', 'viewonce', 'vv', 'weather', 'yt', 'ytmp3', 'ytmp4', 'yts', 'ytsearch', 'ytv']);
+const MINU_NL_DENY = new Set(['restart', 'reset', 'stop', 'leave']);          // never started from a loose sentence - say it explicitly
+const MINU_NEED_DOT = new Set(['stop', 'reset', 'restart', 'reboot', 'shutdown', 'leave', 'resetsession', 'sessions', 'chat', 'system', 'bots', 'open', 'close', 'remove', 'invite', 'announce', 'everyone', 'react', 'send', 'ban', 's', 'tt', 'gd', 'dragon', 'shaggy', 'gpt', 'minu']);   // plain words people say in normal chat
+const isMinuCmd = c => MINU_CMDS.has(c) || !!TOGGLES[c] || !!SOURCE_BY_CMD[c] || SETTING_DEFS.some(d => d.cmd === c);
+const stripMinu = t => {
+  let s = String(t || '').trim();
+  for (let i = 0; i < 2; i++) s = s.replace(/^(?:(?:hey|hy|hi|hello|hay|ado|හේ|හායි)\s+)?(?:minu+|මිනු|මිනූ)(?:[\s,:!\-]|\.(?=\s|$))*/i, '');
+  return s.replace(/[\s,:!.\-]*(?:minu+|මිනු|මිනූ)[\s!.?]*$/i, '').trim();
+};
+const ACTION_HINT = /(karanna|karan|karamu|danna|denna|dapan|dannako|dennako|hoya|balanna|pennanna|ganna|gannako|download|play|\bset\b|change|mode|enable|disable|\bon\b|\boff\b|turn|switch|start|\bstop\b|open|show|send|check|run|setting|menu|help|ping|alive|weather|කරන්න|දාන්න|දෙන්න|හොයන්න|බලන්න|පෙන්නන්න|ඔන්|ඕෆ්|ඔෆ්|මාරු|ඩවුන්ලෝඩ්|සෙට්|ගන්න|ඕන|අරින්න|වහන්න|සක්‍රිය|අක්‍රිය)/i;
+
+// "who made you?"  ->  fixed answer
+function creatorQuestion(t) {
+  const s = String(t || '');
+  if (/(හැදුවේ|හදපු|හැදුව|හැදුවෙ|නිර්මාණය|නිර්මාපක|නිර්මාතෘ|ඩෙවලපර්|හදලා දුන්නේ)/.test(s) && /(කවුද|කවුරු|කව්ද|කවුද\s*ඔයාව)/.test(s)) return true;
+  if (/(who|kau?ru?da|kawda|kauda|kawruda)\b[^.?!]*\b(made|create[d]?|built|develop(?:ed)?|hadu\w*|hadap\w*|owner)/i.test(s)) return true;
+  if (/\b(hadu\w*|hadap\w*)\b[^.?!]*\b(kau?da|kawda|kawruda)\b/i.test(s)) return true;
+  return /\b(your|ur|oyage)\s+(creator|developer|maker|owner)\b|\b(creator|developer)\s+(kau?da|kawda)\b|\boyawa\s+(kau?da|kawda)\s+(hadu|hadap)\w*/i.test(s);
+}
+const CREATOR_LINE = 'මාව හැදුවේ *SHAGGY* අයියයි *Dragon Babe* අයියයි 😍💕';
+
+const MINU_CATALOG = `yt <name|url> (YouTube) | song <name> (MP3) | ytmp3 <url> | ytmp4 <url> | cz/tmb/hf/mm/ss/hela/msb <movie or tv name> | mb <name> (trailer) | apk <app> | anime <name> | sc <name> | lite <app> | book <genre> | pd <link> | tt2 <url> | ttsearch <query> | weather <city> | qr <text> | calc <expression> | menu | ping | alive | lovequote | loveletter <name> | lovemeter <a> & <b> | schedule <time> <text> | tagall | hidetag <text> | admins | gname <text> | gdesc <text> | mute | unmute | kick | promote | demote | vv | jid | groupinfo | sticker | toimg | lang <en|sing|si> | set mode <public|private> | set botname <text> | set botfooter <text> | setting`;
+async function minuIntent(body) {
+  const toggles = [...new Set([...SETTING_DEFS.map(d => d.cmd).filter(Boolean), 'private'])].join(' ');
+  const q = `You turn one WhatsApp request (Sinhala / Singlish / English) into ONE command of a WhatsApp bot.\nCommands: ${MINU_CATALOG}\nSwitches (use "<switch> on" or "<switch> off"): ${toggles}\nAnswer with ONLY JSON like {"cmd":"yt","args":"sinhala song"} or {"cmd":"antidelete","args":"on"}. If the request is just chatting / a question and not a bot action, answer {"cmd":null}.\nRequest: "${String(body).replace(/"/g, "'").slice(0, 300)}"\nJSON:`;
+  const raw = await Promise.race([ai.ask(q), new Promise((_, rej) => setTimeout(() => rej(new Error('intent timeout')), 12000))]);
+  const m = String(raw).match(/\{[\s\S]*?\}/);
+  if (!m) return null;
+  let o; try { o = JSON.parse(m[0]); } catch { return null; }
+  const cmd = String(o?.cmd || '').toLowerCase().replace(/^[.!\/]+/, '').trim();
+  if (!cmd || !isMinuCmd(cmd)) return null;
+  return { cmd, args: String(o.args ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200) };
+}
+
 // ---------- 🧠 Hey Minu AI ----------
 async function handleShaggyAi(ctx, chat, msg, p, sender) {
   const sock = ctx.sock;
@@ -3130,6 +3395,25 @@ async function handleShaggyAi(ctx, chat, msg, p, sender) {
   last.set(who, Date.now());
   if (last.size > 500) last.delete(last.keys().next().value);
   (ctx.aiBusy ||= new Set()).add(who);
+  const sayAi = async t => { const s = await sock.sendMessage(chat, { text: t }, { quoted: msg }).catch(() => null); if (s?.key?.id) ids.add(s.key.id); return s; };
+  if (creatorQuestion(text)) {                                 // 👑 who made you?
+    ctx.aiBusy.delete(who);
+    await sayAi(CREATOR_LINE);
+    return true;
+  }
+  // ⚡ "minu <command> <args>"  ->  runs that command (through the normal dispatcher, as the real sender)
+  const body = stripMinu(text);
+  const dotted = /^[.!\/]/.test(body);
+  const first = body.split(/\s+/)[0].replace(/^[.!\/]+/, '').toLowerCase();
+  const rest = body.split(/\s+/).slice(1).join(' ');
+  const run = async (cmd, args) => {
+    ctx.aiBusy.delete(who);
+    sock.sendPresenceUpdate('paused', chat).catch(() => {});
+    await onMessage(ctx, msg, 'notify', `${PREFIX}${cmd}${args ? ` ${args}` : ''}`);
+  };
+  if (body && triggered && isMinuCmd(first) && (dotted || (!MINU_NEED_DOT.has(first) && first !== 'song'))) {
+    try { await run(first, rest); return true; } catch (e) { console.error('Minu command error:', e?.message); ctx.aiBusy.delete(who); }
+  }
   if (ctx.settings.AI_SONG !== false) {                       // 🎧 Minu sends songs
     const sq = songRequest(text);
     if (sq) {
@@ -3139,6 +3423,22 @@ async function handleShaggyAi(ctx, chat, msg, p, sender) {
       cmdSong(ctx, chat, msg, sq, { auto: true }).catch(e => console.error('Minu song error:', e?.message));
       return true;
     }
+  }
+
+  // ⚡ natural-language request -> command (explicit "minu <command>" was handled above)
+  if (body && triggered) {
+    try {
+      if (ACTION_HINT.test(body)) {
+        if (cfg.typing) sock.sendPresenceUpdate('composing', chat).catch(() => {});
+        const it = await minuIntent(body).catch(e => { console.log('minu intent:', e?.message); return null; });
+        if (it) {
+          if (MINU_NL_DENY.has(it.cmd) || MINU_NEED_DOT.has(it.cmd) && !['send', 'react', 'open', 'close'].includes(it.cmd)) { ctx.aiBusy.delete(who); sock.sendPresenceUpdate('paused', chat).catch(() => {}); await sayAi(`අනේ ඒක ටිකක් බරපතළයි පැටියෝ 🥺 කෙලින්ම *minu .${it.cmd}* කියලා කියන්නකෝ 💕`); return true; }
+          await sayAi(`⚡ හරි පැටියෝ! *${PREFIX}${it.cmd}${it.args ? ` ${it.args}` : ''}* මිනු කරනවා 💕`);
+          await run(it.cmd, it.args);
+          return true;
+        }
+      }
+    } catch (e) { console.error('Minu command error:', e?.message); ctx.aiBusy.delete(who); }
   }
   try {
     if (cfg.typing) sock.sendPresenceUpdate('composing', chat).catch(() => {});
@@ -3158,7 +3458,8 @@ async function handleShaggyAi(ctx, chat, msg, p, sender) {
   return true;
 }
 
-async function onMessage(ctx, msg, type) {
+async function onMessage(ctx, msg, type, forcedText) {
+  const forced = typeof forcedText === 'string';       // Minu runs a command for someone: same checks, no side effects
   if (!msg.message) return;
   const { sock } = ctx;
   const chat = msg.key.remoteJid;
@@ -3173,25 +3474,26 @@ async function onMessage(ctx, msg, type) {
     return;
   }
 
-  cacheMsg(ctx, msg);
-  if (!msg.key.fromMe) bumpMsg();
+  if (!forced) { cacheMsg(ctx, msg); if (!msg.key.fromMe) bumpMsg(); }
 
   const ts = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
   const age = ts ? Date.now() / 1000 - ts : 0;
-  if (age > 120) return;                                          // ignore offline backlog
-  if (type !== 'notify' && !(msg.key.fromMe && age < 30)) return; // own-device commands only
+  if (!forced && age > 120) return;                               // ignore offline backlog
+  if (!forced && type !== 'notify' && !(msg.key.fromMe && age < 30)) return; // own-device commands only
 
   // 👁️ auto view-once -> bot's own number (not awaited: the download must not block other messages)
-  if (!msg.key.fromMe && ctx.settings.AUTO_VV && isViewOnce(msg.message)) autoVV(ctx, msg).catch(e => console.log(`[${ctx.number}] auto vv failed:`, e?.message));
+  if (!forced && !msg.key.fromMe && ctx.settings.AUTO_VV && isViewOnce(msg.message)) autoVV(ctx, msg).catch(e => console.log(`[${ctx.number}] auto vv failed:`, e?.message));
 
   const p = parseMsg(msg);
+  if (forced) p.text = forcedText;
   const sender = msg.key.participantAlt || msg.key.participant || msg.key.remoteJidAlt || chat;
   const isOwner = !!msg.key.fromMe || ctx.owners.has(numOf(sender));
 
   if (ctx.settings.PRIVATE_MODE && !isOwner) return;              // private mode: owner only
-  if (ctx.loveReact?.size && !msg.key.fromMe) loveAutoReact(ctx, chat, msg).catch(() => {});   // 💘 .I-love-you
+  if (!forced && ctx.settings.MINU_REACT !== false && p.text && MINU_RE.test(p.text)) sock.sendMessage(chat, { react: { text: '🍭', key: msg.key } }).catch(() => {});   // 🍭 someone said "මනු"
+  if (!forced && ctx.loveReact?.size && !msg.key.fromMe) loveAutoReact(ctx, chat, msg).catch(() => {});   // 💘 .I-love-you
 
-  if (!msg.key.fromMe) {
+  if (!forced && !msg.key.fromMe) {
     if (ctx.settings.AUTO_READ) sock.readMessages([msg.key]).catch(() => {});
     if (ctx.settings.ANTI_LINK && chat.endsWith('@g.us') && p.text) await antiLink(ctx, chat, msg, sender, p.text).catch(() => {});
     if (ctx.settings.AUTO_REACT && p.text && !p.text.startsWith(PREFIX) && Date.now() - (ctx.lastReact.get(chat) || 0) > 4000) {
@@ -3201,7 +3503,7 @@ async function onMessage(ctx, msg, type) {
   }
 
   // ----- owner typing a new text setting (reply to the prompt) -----
-  if (p.stanzaId && isOwner && p.text) {
+  if (!forced && p.stanzaId && isOwner && p.text) {
     const tw = ctx.waiting.get(p.stanzaId);
     if (tw && tw.stage === 'set_text' && tw.exp > Date.now() && numOf(tw.chat) === numOf(chat)) {
       return handleSetText(ctx, chat, msg, p.stanzaId, tw, p.text);
@@ -3210,7 +3512,8 @@ async function onMessage(ctx, msg, type) {
 
   // ----- number replies (search / episode / quality) -----
   let wid = null;
-  if (p.stanzaId && ctx.waiting.has(p.stanzaId)) wid = p.stanzaId;
+  if (forced) wid = null;
+  else if (p.stanzaId && ctx.waiting.has(p.stanzaId)) wid = p.stanzaId;
   else if (!p.stanzaId && /^\d{1,3}(?:\s+\d{1,3})?$/.test(p.text)) wid = ctx.lastWait.get(chat);
   if (wid) {
     const w = ctx.waiting.get(wid);
@@ -3300,7 +3603,6 @@ async function onMessage(ctx, msg, type) {
     if (ctx.settings.DL_CINE === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'cine' })}${foot(ctx)}` });
     return cmdCineShaggy(ctx, chat, msg, args);
   }
-  if (['movie', 'm', 'mv', 'film', 'tv'].includes(cmd)) return cmdMovie(ctx, chat, msg, args.join(' '), ALL_SOURCES);
   if (SOURCE_BY_CMD[cmd]) return cmdMovie(ctx, chat, msg, args.join(' '), [SOURCE_BY_CMD[cmd]]);
 
   if (cmd === 'dz') return cmdDz(ctx, chat, msg, args.join(' '));
@@ -3311,6 +3613,18 @@ async function onMessage(ctx, msg, type) {
   if (cmd === 'dm') {
     if (ctx.settings.DL_DM === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'dm' })}${foot(ctx)}` });
     return cmdDm(ctx, chat, msg, args.join(' '));
+  }
+  if (['hf', 'helaflix', 'hflix'].includes(cmd)) {
+    if (ctx.settings.DL_HF === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'hf' })}${foot(ctx)}` });
+    return cmdHf(ctx, chat, msg, args.join(' '));
+  }
+  if (['mm', 'moviemania', 'moviemanialk'].includes(cmd)) {
+    if (ctx.settings.DL_MM === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'mm' })}${foot(ctx)}` });
+    return cmdMm(ctx, chat, msg, args.join(' '));
+  }
+  if (['tmb', 'themoviebox', 'tmovie'].includes(cmd)) {
+    if (ctx.settings.DL_TMB === false) return reply({ text: `${L(ctx, 'disabled', { cmd: 'tmb' })}${foot(ctx)}` });
+    return cmdTmb(ctx, chat, msg, args.join(' '));
   }
 
   if (cmd === 'love') return cmdLove(ctx, chat, msg, args);
