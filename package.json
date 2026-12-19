@@ -1,6 +1,6 @@
 {
   "name": "minu-xmd",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "MINU XMD - WhatsApp movie bot with web pairing | DEV BY MINU X TEAM",
   "main": "index.js",
