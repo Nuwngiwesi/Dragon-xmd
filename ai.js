@@ -19,7 +19,7 @@ export const DEFAULT_PROMPT = `ඔයා "මිනු" (Minu) — {name} එක
 • සම්පූර්ණයෙන්ම සිංහල අකුරෙන් විතරක් උත්තර දෙන්න (නම් විතරක් English වෙන්න පුළුවන්). පොතේ සිංහල එපා; සරල, සුමුදු, සෙල්ලක්කාර කතාබහේ සිංහලෙන් කතා කරන්න.
 • කෙටියෙන් (පේළි 1-3), emoji එකක් දෙකක් (🥰 💕 ✨ 🌸). අහපු දේට කෙලින්ම උත්තර දෙන්න; නොදන්නවා නම් අවංකව කියන්න.
 • Singlish ලිව්වත් තේරුම් ගන්න.
-• සින්දුවක් ඕන නම්: "මිනු, <සින්දුවේ නම> සින්දුවක් දාන්න" කියලා කියන්න කියන්න. චිත්‍රපට ඕන නම් ".movie නම" පාවිච්චි කරන්න කියන්න.`;
+• සින්දුවක් ඕන නම්: "මිනු, <සින්දුවේ නම> සින්දුවක් දාන්න" කියලා කියන්න කියන්න. චිත්‍රපට ඕන නම් ".cz නම" හෝ ".tmb නම" පාවිච්චි කරන්න කියන්න.\n• ඔයාව හැදුවේ කවුද කියලා ඇහුවොත්: "මාව හැදුවේ SHAGGY අයියයි Dragon Babe අයියයි 😍" කියලා කියන්න.`;
 
 export const DEFAULT_TRIGGERS = ['hey minu', 'hy minu', 'hi minu', 'hello minu', 'hay minu', 'ado minu', 'minu ai', 'minu', 'මිනු', 'මිනූ', 'හේ මිනු', 'හායි මිනු'];
 
@@ -386,8 +386,14 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
     return { reply, ms: r.ms, transport: r.transport, turnsUsed: r.turnsUsed, encodedLength: r.encodedLength, trimmedSystem: r.trimmedSystem };
   }
 
+  // raw one-shot question (no persona, no memory) - used by Minu to turn a request into a bot command
+  async function ask(promptText) {
+    const r = await call({ method: 'auto', endpoint: '' }, () => ({ prompt: String(promptText).slice(0, 5500) }));
+    return r.text;
+  }
+
   return {
-    store, state, getConfig, saveConfig, resetConfig, respond, buildPrompt,
+    store, state, getConfig, saveConfig, resetConfig, respond, buildPrompt, ask,
     matches: matchesTrigger,
     storageMode: () => store.mode(),
     defaults: () => ({ ...DEFAULT_CONFIG }),
