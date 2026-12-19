@@ -21,6 +21,10 @@ export const DEFAULT_PROMPT = `ඔයා "මිනු" (Minu) — {name} එක
 • Singlish ලිව්වත් තේරුම් ගන්න.
 • සින්දුවක් ඕන නම්: "මිනු, <සින්දුවේ නම> සින්දුවක් දාන්න" කියලා කියන්න කියන්න. චිත්‍රපට ඕන නම් ".cz නම" හෝ ".tmb නම" පාවිච්චි කරන්න කියන්න.\n• ඔයාව හැදුවේ කවුද කියලා ඇහුවොත්: "මාව හැදුවේ SHAGGY අයියයි Dragon Babe අයියයි 😍" කියලා කියන්න.`;
 
+// Short English persona for the GET-only APIs: Sinhala letters cost 9 chars each in a URL, English only 1,
+// so the long Sinhala persona was being chopped off before it ever reached the model.
+export const COMPACT_PERSONA = `You are "Minu", a sweet, loving, playful young Sri Lankan girl chatting with {name} on WhatsApp. Reply ONLY in casual spoken Sinhala written in Sinhala script (සිංහල අකුරු), warm, affectionate, sweetly romantic and a bit flirty like a caring girlfriend (call them "පැටියෝ", "රත්තරං", "සුදු"), but always respectful. Speak as a girl ("මම", "ඔයා", "පැටියෝ", "අනේ"); never use male words like මචං or බං. Keep it to 1-3 short lines with 1-2 emoji (🥰 💕 ✨ 🌸). Answer directly; if you do not know, say so honestly. Understand Singlish. If asked who made you: "මාව හැදුවේ SHAGGY අයියයි Dragon Babe අයියයි 😍". If they want a song: tell them to say "Minu, <song name> sindu ekak danna". For movies: use ".cz name" or ".tmb name".`;
+
 export const DEFAULT_TRIGGERS = ['hey minu', 'hy minu', 'hi minu', 'hello minu', 'hay minu', 'ado minu', 'minu ai', 'minu', 'මිනු', 'මිනූ', 'හේ මිනු', 'හායි මිනු'];
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -286,7 +290,7 @@ function makeStore({ getDb, dataDir }) {
 export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', log = console }) {
   const store = makeStore({ getDb, dataDir });
   const cfgCache = new Map();           // number -> { v, exp }
-  const state = { postOk: null };       // learnt once: does the API accept POST?
+  const state = { postOk: false, health: {} };   // the AI APIs are GET-only; health = per-provider fail count / cooldown
 
   async function getConfig(number) {
     const c = cfgCache.get(number);
@@ -312,11 +316,11 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
 
   // ---- prompt ----
   function buildPrompt(cfg, hist, userText, vars, { encodedBudget = 0, reminder = false } = {}) {
-    const sys = fill(cfg.prompt, vars);
-    const head = `${sys}\n\nදැන් වෙලාව: ${vars.date} ${vars.time}`;
+    const sys = fill(cfg.prompt === DEFAULT_PROMPT ? COMPACT_PERSONA : cfg.prompt, vars);
+    const head = `${sys}\n\nNow (Sri Lanka): ${vars.date} ${vars.time}`;
     const user = clip(userText, encodedBudget ? 400 : 1500);
     const lines = hist.map(m => `${m.r === 'u' ? 'User' : 'Minu AI'}: ${clip(String(m.t).replace(/\n+/g, ' '), encodedBudget ? 200 : 600)}`);
-    const tail = `User: ${user}${reminder ? '\n(සිංහල අකුරෙන් පමණක් උත්තර දෙන්න!)' : ''}\nMinu AI:`;
+    const tail = `User: ${user}${reminder ? '\n(Reply ONLY in Sinhala script, not English or Chinese!)' : ''}\nMinu AI:`;
     const build = ls => `${head}${ls.length ? `\n\n${ls.join('\n')}` : ''}\n\n${tail}`;
     let out = build(lines), trimmedSystem = false;
     if (encodedBudget) {
@@ -331,32 +335,78 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
     return { prompt: out, turnsUsed: lines.length, trimmedSystem, encodedLength: encLen(out) };
   }
 
-  // ---- transport ----
-  async function call(cfg, buildFor) {
-    const url = cfg.endpoint || `${apiBase}/v1/ai/chat`;
-    const order = cfg.method === 'get' ? ['get'] : cfg.method === 'post' ? ['post'] : state.postOk === false ? ['get'] : ['post', 'get'];
-    let lastErr = null;
-    for (const m of order) {
-      const b = buildFor(m);
-      try {
-        const t0 = Date.now();
-        const res = m === 'post'
-          ? await web.post(url, { q: b.prompt, api_key: apiKey }, { timeout: 40000, headers: { 'Content-Type': 'application/json' } })
-          : await web.get(url, { params: { q: b.prompt, api_key: apiKey }, timeout: 30000 });
-        const text = pickText(res.data);
-        if (!text) throw Object.assign(new Error('empty answer'), { soft: true });
-        if (m === 'post' && cfg.method === 'auto') state.postOk = true;
-        return { text, transport: m, ms: Date.now() - t0, ...b };
-      } catch (e) {
-        lastErr = e;
-        if (m === 'post' && cfg.method === 'auto') {
-          const st = e.response?.status;
-          if (!st || e.soft || [400, 404, 405, 415, 422, 501].includes(st)) { if (st || e.soft) state.postOk = false; continue; }   // network error: try GET once, keep learning
-        }
-        if (order.length === 1 || m === 'get') break;
-      }
-    }
-    throw lastErr || new Error('no answer');
+  // ---- transport: 3 AI APIs, fastest-first, with automatic fallback ----
+  //  Order comes from AI_PROVIDERS in .env (default "gemini,deepseek,chat").
+  //  - a provider that just failed is skipped for a while (cooldown) so the next message is not slowed down
+  //  - if the first one has not answered after HEDGE_MS, the next one starts in parallel; first good answer wins
+  const PROVIDERS = {
+    gemini:   { id: 'gemini',   path: '/v1/ai/gemini',   param: 'prompt', timeout: 22000 },
+    deepseek: { id: 'deepseek', path: '/v1/ai/deepseek', param: 'text',   timeout: 22000 },
+    chat:     { id: 'chat',     path: '/v1/ai/chat',     param: 'q',      timeout: 22000 },
+  };
+  const HEDGE_MS = clampInt(process.env.AI_HEDGE_MS, 1500, 15000, 5000);
+  const DEADLINE_MS = clampInt(process.env.AI_DEADLINE_MS, 8000, 90000, 32000);
+  const envOrder = () => (process.env.AI_PROVIDERS || 'gemini,deepseek,chat').split(',').map(x => x.trim().toLowerCase()).filter(x => PROVIDERS[x]);
+
+  function orderedProviders(cfg) {
+    const base = envOrder(); if (!base.length) base.push('gemini', 'deepseek', 'chat');
+    const list = base.map(id => PROVIDERS[id]);
+    const now = Date.now();
+    const healthy = list.filter(p => (state.health[p.id]?.until || 0) <= now);
+    const resting = list.filter(p => (state.health[p.id]?.until || 0) > now);
+    const out = [...healthy, ...resting];                         // all in cooldown? still try them, just last
+    if (cfg.endpoint) out.unshift({ id: 'custom', url: cfg.endpoint, param: 'q', timeout: 22000 });
+    return out;
+  }
+  const markOk = (id, ms) => { const h = state.health[id] ||= {}; h.fails = 0; h.until = 0; h.lastMs = ms; h.ok = (h.ok || 0) + 1; };
+  const markFail = (id, e) => {
+    const h = state.health[id] ||= {};
+    h.fails = (h.fails || 0) + 1; h.err = String(e?.message || e).slice(0, 80);
+    h.until = Date.now() + Math.min(90000, 8000 * h.fails * h.fails);          // 8s, 32s, 72s, 90s ...
+    log.error?.(`[ai] ${id} failed (${h.fails}x): ${h.err}`);
+  };
+
+  async function callOne(p, prompt) {
+    const t0 = Date.now();
+    try {
+      const res = await web.get(p.url || `${apiBase}${p.path}`, { params: { [p.param]: prompt, api_key: apiKey }, timeout: p.timeout });
+      if (res.data?.status === false) throw new Error(res.data?.message || res.data?.error || 'api status false');
+      const text = pickText(res.data);
+      if (!text) throw new Error('empty answer');
+      const ms = Date.now() - t0;
+      markOk(p.id, ms);
+      return { text, provider: p.id, ms };
+    } catch (e) { markFail(p.id, e); throw e; }
+  }
+
+  // start providers one after another (next one starts when the previous fails OR after HEDGE_MS); first accepted answer wins
+  function hedge(list, run, accept) {
+    return new Promise((resolve, reject) => {
+      let started = 0, pending = 0, done = false, best = null, lastErr = null, timer = null;
+      const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); fn(v); };
+      const next = () => {
+        if (done) return;
+        if (started < list.length) return launch();
+        if (pending === 0) best ? finish(resolve, best) : finish(reject, lastErr || new Error('no answer'));
+      };
+      const launch = () => {
+        if (done || started >= list.length) return;
+        clearTimeout(timer);
+        const p = list[started++]; pending++;
+        if (started < list.length) timer = setTimeout(launch, HEDGE_MS);
+        run(p).then(r => {
+          pending--; if (done) return;
+          if (!accept || accept(r)) finish(resolve, r); else { best ||= r; next(); }
+        }, e => { pending--; lastErr = e; next(); });
+      };
+      launch();
+    });
+  }
+
+  async function call(cfg, buildFor, accept) {
+    const b = buildFor('get');
+    const r = await hedge(orderedProviders(cfg), p => callOne(p, b.prompt).then(x => ({ ...x, ...b })), accept);
+    return { ...r, transport: r.provider };
   }
 
   // ---- public: answer one message (memory aware) ----
@@ -365,13 +415,15 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
     const eff = promptOverride ? { ...cfg, prompt: str(promptOverride, 4000) || cfg.prompt } : cfg;
     const hist = history ? await store.history(key, cfg.historyTurns, cfg.memoryDays).catch(() => []) : [];
     const vars = { name: name || 'යාළුවා', bot: botName, ...lkNow() };
-    const GET_BUDGET = 6500;
-    const run = reminder => call(eff, m => buildPrompt(eff, hist, text, vars, { encodedBudget: m === 'get' ? GET_BUDGET : 0, reminder }));
+    const GET_BUDGET = 6000;
+    const okSi = cfg.forceSinhala ? (r => sinhalaShare(r.text).ok) : null;   // English / Chinese answer = "not good", ask the next API
+    const run = reminder => call(eff, () => buildPrompt(eff, hist, text, vars, { encodedBudget: GET_BUDGET, reminder }), okSi);
+    const deadline = p => Promise.race([p, new Promise((_, rej) => { const t = setTimeout(() => rej(new Error('AI timeout')), DEADLINE_MS); t.unref?.(); })]);
     let r;
     try {
-      r = await run(false);
+      r = await deadline(run(false));
       if (cfg.forceSinhala && !sinhalaShare(r.text).ok) {              // English / Singlish came back: ask once more, firmly
-        try { const r2 = await run(true); if (sinhalaShare(r2.text).si >= sinhalaShare(r.text).si) r = r2; } catch { /* keep first */ }
+        try { const r2 = await deadline(run(true)); if (sinhalaShare(r2.text).si >= sinhalaShare(r.text).si) r = r2; } catch { /* keep first */ }
       }
     } catch (e) {
       if (save) store.bump(number, 'fails').catch(() => {});
@@ -383,12 +435,12 @@ export function createAi({ getDb, web, apiBase, apiKey, dataDir = './data/ai', l
       store.append(key, { number, chat, user, name, group }, text, reply).catch(e => log.error('[ai] save memory:', e?.message));
       store.bump(number, 'replies', r.ms).catch(() => {});
     }
-    return { reply, ms: r.ms, transport: r.transport, turnsUsed: r.turnsUsed, encodedLength: r.encodedLength, trimmedSystem: r.trimmedSystem };
+    return { reply, ms: r.ms, transport: r.provider || r.transport, provider: r.provider, turnsUsed: r.turnsUsed, encodedLength: r.encodedLength, trimmedSystem: r.trimmedSystem };
   }
 
   // raw one-shot question (no persona, no memory) - used by Minu to turn a request into a bot command
   async function ask(promptText) {
-    const r = await call({ method: 'auto', endpoint: '' }, () => ({ prompt: String(promptText).slice(0, 5500) }));
+    const r = await call({ endpoint: '' }, () => ({ prompt: String(promptText).slice(0, 5500) }));
     return r.text;
   }
 
@@ -422,7 +474,7 @@ export function mountAiRoutes(router, { guard, sessions, ai, botName }) {
     try {
       res.set('Cache-Control', 'no-store').json({
         config: await ai.getConfig(c.n), defaults: ai.defaults(), online: !!c.ctx.open, storage: ai.storageMode(),
-        transport: ai.state.postOk === null ? 'unknown' : ai.state.postOk ? 'post' : 'get', stats: await ai.store.stats(c.n),
+        transport: 'get', providers: ai.state.health, stats: await ai.store.stats(c.n),
         switchOn: c.ctx.settings.SHAGGY_AI !== false,
       });
     } catch (e) { fail(res, e, 'config'); }
